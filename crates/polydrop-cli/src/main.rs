@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
-use polydrop_dbus::{Device, PolyDropProxy, QUICK_SHARE, Transfer, TransferState, explain};
+use polydrop_dbus::{
+    AIRDROP, Device, PolyDropProxy, QUICK_SHARE, Transfer, TransferState, explain, protocol_name,
+};
 
 /// How long to look for phones.
 const SEARCH: Duration = Duration::from_secs(15);
@@ -15,13 +17,26 @@ const SEARCH: Duration = Duration::from_secs(15);
 #[derive(Parser)]
 #[command(name = "polydrop", version)]
 struct Cli {
+    /// Use experimental AirDrop for visible, hide, devices and send
+    #[arg(long, global = true)]
+    airdrop: bool,
     #[command(subcommand)]
     command: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Look for nearby devices for 15 seconds
+    /// Turn Quick Share on or off
+    QuickShare {
+        #[arg(value_parser = ["on", "off"])]
+        setting: String,
+    },
+    /// Enable or disable the experimental AirDrop controls
+    Airdrop {
+        #[arg(value_parser = ["on", "off"])]
+        setting: String,
+    },
+    /// List nearby devices and their protocols for 15 seconds
     Devices,
     /// Send files and wait for the result
     Send {
@@ -78,8 +93,9 @@ fn megabytes(bytes: u64) -> String {
 fn describe(t: &Transfer) -> String {
     let way = if t.is_incoming() { "from" } else { "to" };
     let mut line = format!(
-        "{}  {} {way} {}, {}, {}",
+        "{}  {}  {} {way} {}, {}, {}",
         t.id,
+        protocol_name(&t.protocol),
         t.title(),
         t.device,
         megabytes(t.size),
@@ -96,7 +112,7 @@ fn describe(t: &Transfer) -> String {
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run(Cli::parse().command).await {
+    if let Err(e) = run(Cli::parse()).await {
         let message = match e.downcast_ref::<zbus::Error>() {
             Some(e) => explain(e),
             None => format!("{e:#}"),
@@ -106,20 +122,50 @@ async fn main() {
     }
 }
 
-async fn run(command: Cmd) -> Result<()> {
+async fn run(cli: Cli) -> Result<()> {
+    let protocol = if cli.airdrop { AIRDROP } else { QUICK_SHARE };
     let bus = zbus::Connection::session()
         .await
         .context("Cannot reach the session D-Bus")?;
     let polydrop = PolyDropProxy::new(&bus).await?;
 
-    match command {
-        Cmd::Devices => devices(&polydrop).await?,
-        Cmd::Send { device, files } => send(&polydrop, &device, files).await?,
+    match cli.command {
+        Cmd::QuickShare { setting } => {
+            polydrop.set_quick_share_enabled(setting == "on").await?;
+            println!("Quick Share is {setting}.");
+        }
+        Cmd::Airdrop { setting } => {
+            polydrop.set_airdrop_enabled(setting == "on").await?;
+            println!("Experimental AirDrop is {setting}.");
+        }
+        Cmd::Devices => devices(&polydrop, cli.airdrop).await?,
+        Cmd::Send { device, files } => send(&polydrop, protocol, &device, files).await?,
         Cmd::Visible { time } => {
-            polydrop.set_visibility(QUICK_SHARE, time).await?;
+            polydrop.set_visibility(protocol, time).await?;
+            if cli.airdrop {
+                println!("Starting AirDrop. This can take a few minutes.");
+                loop {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    match polydrop.airdrop_status().await?.as_str() {
+                        "starting" => continue,
+                        "" if polydrop
+                            .visibility()
+                            .await?
+                            .get(AIRDROP)
+                            .copied()
+                            .unwrap_or(0)
+                            > now() =>
+                        {
+                            break;
+                        }
+                        "" | "stopping" => bail!("AirDrop was stopped."),
+                        reason => bail!("{reason}"),
+                    }
+                }
+            }
             println!("Visible as \"{}\".", polydrop.device_name().await?);
         }
-        Cmd::Hide => polydrop.set_visibility(QUICK_SHARE, 0).await?,
+        Cmd::Hide => polydrop.set_visibility(protocol, 0).await?,
         Cmd::Status => status(&polydrop).await?,
         Cmd::Watch => watch(&polydrop).await?,
         Cmd::Accept { id } => polydrop.accept_transfer(&id).await?,
@@ -129,16 +175,41 @@ async fn run(command: Cmd) -> Result<()> {
     Ok(())
 }
 
-async fn devices(polydrop: &PolyDropProxy<'_>) -> Result<()> {
+async fn devices(polydrop: &PolyDropProxy<'_>, only_airdrop: bool) -> Result<()> {
     let mut changes = polydrop.receive_devices_changed().await;
-    polydrop.start_discovery(QUICK_SHARE).await?;
-    println!("Looking for phones. Open Quick Share on the phone and let everyone find it.");
+    let mut protocols = Vec::new();
+    if !only_airdrop {
+        if polydrop.quick_share_enabled().await? {
+            polydrop.start_discovery(QUICK_SHARE).await?;
+            protocols.push(QUICK_SHARE);
+        } else {
+            println!("Quick Share is off. Run polydrop quick-share on.");
+        }
+    }
+    let shown = polydrop.visibility().await?;
+    if only_airdrop || shown.get(AIRDROP).is_some_and(|&until| until > now()) {
+        polydrop.start_discovery(AIRDROP).await?;
+        protocols.push(AIRDROP);
+    } else if polydrop.airdrop_enabled().await? {
+        println!("AirDrop is hidden. Run polydrop --airdrop visible to include it.");
+    }
+    if protocols.is_empty() {
+        bail!("Nothing to search with.");
+    }
+    let names: Vec<_> = protocols.iter().map(|p| protocol_name(p)).collect();
+    println!(
+        "Looking for {} devices. Set the other device to receive from everyone.",
+        names.join(" and ")
+    );
     let mut shown: Vec<String> = Vec::new();
     let _ = tokio::time::timeout(SEARCH, async {
         while let Some(change) = changes.next().await {
             for device in change.get().await.unwrap_or_default() {
-                if !shown.contains(&device.id) {
-                    println!("{}  {}", device.name, device.id);
+                if protocols.contains(&device.protocol.as_str()) && !shown.contains(&device.id) {
+                    println!("{}", row(&device));
+                    if let Some(problem) = &device.problem {
+                        println!("             {problem}");
+                    }
                     shown.push(device.id);
                 }
             }
@@ -146,9 +217,19 @@ async fn devices(polydrop: &PolyDropProxy<'_>) -> Result<()> {
     })
     .await;
     if shown.is_empty() {
-        bail!("No devices found. Both devices must be on the same Wi-Fi network.");
+        bail!("No nearby {} devices found.", names.join(" or "));
     }
     Ok(())
+}
+
+fn row(device: &Device) -> String {
+    format!(
+        "{:<11}  {:<7}  {}  {}",
+        protocol_name(&device.protocol),
+        device.kind,
+        device.name,
+        device.id
+    )
 }
 
 /// The device with this ID or name, or nothing while it is not there yet.
@@ -168,7 +249,15 @@ fn pick(devices: Vec<Device>, wanted: &str) -> Result<Option<Device>> {
     Ok(first)
 }
 
-async fn send(polydrop: &PolyDropProxy<'_>, wanted: &str, files: Vec<PathBuf>) -> Result<()> {
+async fn send(
+    polydrop: &PolyDropProxy<'_>,
+    protocol: &str,
+    wanted: &str,
+    files: Vec<PathBuf>,
+) -> Result<()> {
+    if protocol == QUICK_SHARE && !polydrop.quick_share_enabled().await? {
+        bail!("Quick Share is off. Run polydrop quick-share on.");
+    }
     let paths = files
         .iter()
         .map(|f| {
@@ -182,19 +271,23 @@ async fn send(polydrop: &PolyDropProxy<'_>, wanted: &str, files: Vec<PathBuf>) -
 
     let mut changes = polydrop.receive_devices_changed().await;
     let mut transfers = polydrop.receive_transfers_changed().await;
-    polydrop.start_discovery(QUICK_SHARE).await?;
+    polydrop.start_discovery(protocol).await?;
     let device = tokio::time::timeout(SEARCH, async {
         while let Some(change) = changes.next().await {
-            if let Some(device) = pick(change.get().await?, wanted)? {
+            let matches = change
+                .get()
+                .await?
+                .into_iter()
+                .filter(|d| d.protocol == protocol && d.problem.is_none())
+                .collect();
+            if let Some(device) = pick(matches, wanted)? {
                 return Ok(device);
             }
         }
         bail!("The PolyDrop service has stopped")
     })
     .await
-    .map_err(|_| {
-        anyhow!("{wanted} was not found. Run \"polydrop devices\" to see who is near.")
-    })??;
+    .map_err(|_| anyhow!("{wanted} was not found on {}.", protocol_name(protocol)))??;
 
     let id = polydrop.send_files(&device.id, &paths).await?;
     println!("Accept the transfer on {}.", device.name);
@@ -230,11 +323,36 @@ async fn status(polydrop: &PolyDropProxy<'_>) -> Result<()> {
     let name = polydrop.device_name().await?;
     let visibility = polydrop.visibility().await?;
     match visibility.get(QUICK_SHARE).copied().unwrap_or(0) {
-        0 => println!("Hidden. This computer is called \"{name}\"."),
+        _ if !polydrop.quick_share_enabled().await? => {
+            println!("Quick Share is off. This computer is called \"{name}\".");
+        }
+        0 => println!("Quick Share hidden. This computer is called \"{name}\"."),
         until => println!(
-            "Visible as \"{name}\" for {} more seconds.",
+            "Quick Share visible as \"{name}\" for {} more seconds.",
             until.saturating_sub(now())
         ),
+    }
+    let status = polydrop.airdrop_status().await?;
+    let left = visibility
+        .get(AIRDROP)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(now());
+    if let Some(reason) = polydrop
+        .capabilities()
+        .await?
+        .remove(AIRDROP)
+        .and_then(|c| c.reason)
+    {
+        println!("AirDrop unavailable. {reason}");
+    } else if !status.is_empty() {
+        println!("AirDrop · {status}");
+    } else if !polydrop.airdrop_enabled().await? {
+        println!("Experimental AirDrop is off.");
+    } else if left > 0 {
+        println!("AirDrop visible for {left} more seconds.");
+    } else {
+        println!("AirDrop hidden.");
     }
     for transfer in polydrop.transfers().await? {
         println!("{}", describe(&transfer));
@@ -287,6 +405,7 @@ mod tests {
             name: "Galaxy".into(),
             kind: "phone".into(),
             protocol: QUICK_SHARE.into(),
+            problem: None,
         };
         let both = || vec![device("a"), device("b")];
         assert!(pick(both(), "galaxy").is_err());

@@ -3,6 +3,7 @@
 //! One user process without root. It owns every transfer, and the desktop app and
 //! the `polydrop` command talk to it over the session D-Bus.
 
+mod airdrop;
 mod bus;
 mod config;
 mod history;
@@ -29,13 +30,29 @@ use crate::quickshare::QuickShare;
 use crate::service::{Command, Service, Shared};
 use crate::state::State;
 
-/// The engine logs file names and transfer details, so it is silent by default.
-/// Use `RUST_LOG=info,rqs_lib=debug` to look for a problem.
-const DEFAULT_LOG: &str = "info,rqs_lib=off";
+/// Only the engine’s transport diagnostics omit device names, filenames and codes.
+/// Use `RUST_LOG=info,rqs_lib=debug` to look for a problem in the engine.
+const DEFAULT_LOG: &str = "info,rqs_lib=off,rqs_lib::transport=info";
+/// Adds every device with its protocol and address, and why one is not listed.
+const DEBUG_LOG: &str = "info,polydropd=debug,rqs_lib=off,rqs_lib::transport=info";
+const USAGE: &str = "Usage: polydropd [--debug]
+
+  --debug  Log devices, their protocols and transfers. This includes device names.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| DEFAULT_LOG.into());
+    let mut log = DEFAULT_LOG;
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--debug" => log = DEBUG_LOG,
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            other => anyhow::bail!("Unknown option {other}.\n{USAGE}"),
+        }
+    }
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| log.into());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -55,7 +72,11 @@ async fn main() -> Result<()> {
     let (quick_share, events) = QuickShare::start(&config).await?;
     let port = config.port;
     let download_dir = config.download_dir();
-    let state = Shared::new(State::new(config, rqs_lib::device_name()));
+    let mut initial = State::new(config, rqs_lib::device_name());
+    if let Some(reason) = airdrop::previous_failure() {
+        initial.airdrop_status = reason.into();
+    }
+    let state = Shared::new(initial);
     let (commands, receiver) = mpsc::channel(16);
 
     let connection = zbus::connection::Builder::session()

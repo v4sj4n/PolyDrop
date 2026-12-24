@@ -8,7 +8,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::progress::Progress;
 use gpui_component::{ActiveTheme, Icon, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
-use polydrop_dbus::{Transfer, TransferState};
+use polydrop_dbus::{Transfer, TransferState, protocol_name};
 
 use crate::client::Action;
 use crate::window::{Window, card, clipped, heading};
@@ -81,7 +81,9 @@ impl Window {
     fn render_transfer(&self, t: &Transfer, cx: &mut Context<Self>) -> AnyElement {
         let state = t.state();
         let button = |name: &str, label: &'static str| {
-            Button::new(SharedString::from(format!("{name}-{}", t.id))).label(label)
+            Button::new(SharedString::from(format!("{name}-{}", t.id)))
+                .cursor_pointer()
+                .label(label)
         };
         let (accept, reject, cancel) = (t.id.clone(), t.id.clone(), t.id.clone());
         let asks = state == TransferState::Waiting && t.is_incoming();
@@ -109,7 +111,14 @@ impl Window {
                             .child(div().flex_1().min_w_0().font_semibold().child(clipped(
                                 SharedString::from(format!("title-{}", t.id)),
                                 t.title(),
-                            ))),
+                            )))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(protocol_name(&t.protocol).to_owned()),
+                            ),
                     )
                     .child(
                         div()

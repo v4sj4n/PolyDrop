@@ -14,7 +14,7 @@ use gpui::{
 use gpui_component::{Root, TitleBar};
 
 /// Matches the name of the launcher file, so desktops can find the icon.
-const APP_ID: &str = "io.github.v4sj4n.PolyDrop";
+const APP_ID: &str = "PolyDrop";
 
 fn main() {
     let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);

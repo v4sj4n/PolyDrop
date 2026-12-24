@@ -11,11 +11,22 @@ pub const PATH: &str = "/io/github/v4sj4n/PolyDrop";
 pub const QUICK_SHARE: &str = "quickshare";
 pub const AIRDROP: &str = "airdrop";
 
+/// The name to show a person. An unknown protocol is shown as it came.
+pub fn protocol_name(protocol: &str) -> &str {
+    match protocol {
+        QUICK_SHARE => "Quick Share",
+        AIRDROP => "AirDrop",
+        other => other,
+    }
+}
+
 /// `SetVisibility` seconds that mean "until the screen locks".
 pub const UNTIL_LOCK: u32 = u32::MAX;
 
-/// A device that files can be sent to. Its ID is valid only while it is listed.
-#[derive(Clone, Debug, PartialEq, SerializeDict, DeserializeDict, Type, Variant, OwnedVariant)]
+/// A nearby device. Its ID is valid only while it is listed.
+#[derive(
+    Clone, Debug, Default, PartialEq, SerializeDict, DeserializeDict, Type, Variant, OwnedVariant,
+)]
 #[zbus(signature = "dict")]
 pub struct Device {
     pub id: String,
@@ -24,6 +35,8 @@ pub struct Device {
     #[zbus(rename = "type")]
     pub kind: String,
     pub protocol: String,
+    /// Why files cannot be sent to it now, and what to do. Left out when they can.
+    pub problem: Option<String>,
 }
 
 /// One transfer. Values that are not known are left out on the bus.
@@ -206,6 +219,12 @@ pub trait PolyDrop {
     fn history_enabled(&self) -> zbus::Result<bool>;
     #[zbus(property)]
     fn set_history_enabled(&self, enabled: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn quick_share_enabled(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_quick_share_enabled(&self, enabled: bool) -> zbus::Result<()>;
+    #[zbus(property)]
+    fn airdrop_status(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn airdrop_enabled(&self) -> zbus::Result<bool>;
     #[zbus(property)]

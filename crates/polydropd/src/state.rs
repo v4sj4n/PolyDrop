@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use polydrop_dbus::{Device, Error, QUICK_SHARE, Transfer, TransferState};
+use polydrop_dbus::{AIRDROP, Device, Error, QUICK_SHARE, Transfer, TransferState};
 
 use crate::config::Config;
 use crate::visibility::Visibility;
@@ -17,6 +17,8 @@ pub struct State {
     pub config: Config,
     pub device_name: String,
     pub visibility: Visibility,
+    pub airdrop_visibility: Visibility,
+    pub airdrop_status: String,
     pub devices: Vec<Device>,
     /// Oldest first.
     pub transfers: Vec<Transfer>,
@@ -28,6 +30,7 @@ pub struct State {
 
 /// What the engine says about a file someone wants to send here.
 pub struct Request {
+    pub protocol: &'static str,
     pub engine_id: String,
     pub device: String,
     pub files: Vec<String>,
@@ -41,6 +44,8 @@ impl State {
             config,
             device_name,
             visibility: Visibility::default(),
+            airdrop_visibility: Visibility::default(),
+            airdrop_status: String::new(),
             devices: Vec::new(),
             transfers: Vec::new(),
             engine_ids: HashMap::new(),
@@ -50,7 +55,12 @@ impl State {
 
     /// Lists an incoming request, or says why it is declined without asking.
     pub fn request(&mut self, request: Request, now: u64) -> Result<Transfer, &'static str> {
-        if !self.visibility.is_visible() {
+        let visibility = match request.protocol {
+            AIRDROP => &self.airdrop_visibility,
+            QUICK_SHARE => &self.visibility,
+            _ => return Err("unknown protocol"),
+        };
+        if visibility.until() <= now {
             return Err("this computer is hidden");
         }
         let waiting = || {
@@ -58,7 +68,7 @@ impl State {
                 .iter()
                 .filter(|t| t.is_incoming() && t.state() == TransferState::Waiting)
         };
-        if waiting().any(|t| t.device == request.device) {
+        if waiting().any(|t| t.protocol == request.protocol && t.device == request.device) {
             return Err("this sender already has a request waiting");
         }
         if waiting().count() >= PENDING_LIMIT {
@@ -67,6 +77,7 @@ impl State {
         Ok(self.add(
             request.engine_id,
             Transfer {
+                protocol: request.protocol.into(),
                 direction: "incoming".into(),
                 device: request.device,
                 files: request.files,
@@ -90,6 +101,10 @@ impl State {
                 "That device is no longer nearby. Wait for it to appear again.".into(),
             ));
         };
+        if let Some(problem) = &device.problem {
+            return Err(Error::Unavailable(problem.clone()));
+        }
+        let protocol = device.protocol.clone();
         let device = device.name.clone();
         if self.engine_ids.values().any(|id| id == device_id) {
             return Err(Error::Busy(format!(
@@ -99,6 +114,7 @@ impl State {
         Ok(self.add(
             device_id.to_owned(),
             Transfer {
+                protocol,
                 direction: "outgoing".into(),
                 device,
                 files,
@@ -112,13 +128,26 @@ impl State {
         self.last_id += 1;
         let transfer = Transfer {
             id: self.last_id.to_string(),
-            protocol: QUICK_SHARE.into(),
             state: TransferState::Waiting.as_str().into(),
             ..transfer
         };
         self.engine_ids.insert(transfer.id.clone(), engine_id);
         self.transfers.push(transfer.clone());
         transfer
+    }
+
+    pub fn active(&self, protocol: &str) -> Vec<String> {
+        self.transfers
+            .iter()
+            .filter(|t| t.protocol == protocol && !t.state().is_over())
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    pub fn is_airdrop(&self, id: &str) -> bool {
+        self.transfers
+            .iter()
+            .any(|t| t.id == id && t.protocol == AIRDROP)
     }
 
     /// The engine's ID of a running transfer.
@@ -186,6 +215,10 @@ impl State {
         transfer.expires = None;
         transfer.hint = message(transfer, state);
         if state == TransferState::Completed {
+            if transfer.protocol == AIRDROP && transfer.is_incoming() {
+                // Older senders omit sizes from the prompt.
+                transfer.size = transfer.done;
+            }
             transfer.done = transfer.size;
             if transfer.is_incoming() {
                 transfer.paths = Some(paths);
@@ -214,6 +247,9 @@ fn message(transfer: &Transfer, state: TransferState) -> Option<String> {
     let text = match (state, transfer.is_incoming()) {
         (TransferState::Declined, false) => format!("{device} declined the transfer."),
         (TransferState::Expired, _) => "Nobody answered in time, so it was declined.".into(),
+        (TransferState::Failed, _) if transfer.protocol == AIRDROP => format!(
+            "AirDrop with {device} failed. Keep both devices nearby and set AirDrop to Everyone for 10 Minutes."
+        ),
         (TransferState::Failed, _) => format!(
             "The connection to {device} was lost. Keep both devices on the same Wi-Fi and try again."
         ),
@@ -226,6 +262,20 @@ fn message(transfer: &Transfer, state: TransferState) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_device_that_cannot_be_reached_takes_no_files() {
+        let mut state = State::new(Config::default(), "Desk".into());
+        state.devices.push(Device {
+            id: "phone".into(),
+            protocol: QUICK_SHARE.into(),
+            problem: Some("Join the same Wi-Fi.".into()),
+            ..Default::default()
+        });
+        let refused = state.send("phone", vec!["a.jpg".into()], 1);
+        assert!(matches!(refused, Err(Error::Unavailable(why)) if why == "Join the same Wi-Fi."));
+        assert!(state.transfers.is_empty());
+    }
+
     const NOW: u64 = 1000;
 
     fn visible() -> State {
@@ -236,6 +286,7 @@ mod tests {
 
     fn request(engine_id: &str, device: &str) -> Request {
         Request {
+            protocol: QUICK_SHARE,
             engine_id: engine_id.into(),
             device: device.into(),
             files: vec!["a.jpg".into()],
@@ -250,6 +301,7 @@ mod tests {
             name: "Galaxy".into(),
             kind: "phone".into(),
             protocol: QUICK_SHARE.into(),
+            ..Default::default()
         });
     }
 
@@ -258,6 +310,42 @@ mod tests {
         let mut state = State::new(Config::default(), "Desk".into());
         assert!(state.request(request("x", "Galaxy"), NOW).is_err());
         assert!(state.transfers.is_empty());
+    }
+
+    #[test]
+    fn visibility_and_pending_requests_are_separate_per_protocol() {
+        let mut state = visible();
+        let offer = || Request {
+            protocol: AIRDROP,
+            code: None,
+            ..request("airdrop:in:1", "Phone")
+        };
+        assert!(state.request(offer(), NOW).is_err());
+        let quick = state.request(request("wifi", "Phone"), NOW).unwrap();
+        state.airdrop_visibility.set(10, NOW).unwrap();
+        let air = state.request(offer(), NOW).unwrap();
+        assert_eq!(air.protocol, AIRDROP);
+        assert_eq!(state.active(AIRDROP), [air.id]);
+        assert_eq!(state.active(QUICK_SHARE), [quick.id]);
+        assert!(state.airdrop_visibility.expire(NOW + 10));
+        assert!(state.visibility.is_visible());
+    }
+
+    #[test]
+    fn outgoing_transfer_uses_the_selected_protocol() {
+        let mut state = visible();
+        state.devices.push(Device {
+            id: "airdrop:peer".into(),
+            name: "Phone".into(),
+            kind: "phone".into(),
+            protocol: AIRDROP.into(),
+            ..Default::default()
+        });
+        let transfer = state
+            .send("airdrop:peer", vec!["photo.jpg".into()], 10)
+            .unwrap();
+        assert_eq!(transfer.protocol, AIRDROP);
+        assert!(state.active(QUICK_SHARE).is_empty());
     }
 
     #[test]

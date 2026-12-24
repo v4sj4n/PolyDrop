@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use async_channel::{Receiver, Sender};
 use futures_util::{FutureExt, StreamExt, select};
-use polydrop_dbus::{Device, PATH, PolyDropProxy, QUICK_SHARE, SERVICE, Transfer, explain};
+use polydrop_dbus::{
+    AIRDROP, Device, PATH, PolyDropProxy, QUICK_SHARE, SERVICE, Transfer, explain,
+};
 use zbus::proxy::CacheProperties;
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -19,6 +21,11 @@ pub struct Snapshot {
     pub transfers: Vec<Transfer>,
     /// Seconds since 1970. 0 is hidden.
     pub visible_until: u64,
+    pub airdrop_until: u64,
+    pub airdrop_status: String,
+    pub quick_share_enabled: bool,
+    pub airdrop_enabled: bool,
+    pub airdrop_problem: Option<String>,
     pub device_name: String,
     pub download_dir: String,
     pub history_enabled: bool,
@@ -40,6 +47,9 @@ pub enum Update {
 pub enum Action {
     /// 0 hides.
     ShowFor(u32),
+    SetQuickShare(bool),
+    SetAirDrop(bool),
+    ShowAirDrop(u32),
     Send(String, Vec<PathBuf>),
     Accept(String),
     Reject(String),
@@ -123,8 +133,11 @@ async fn session(todo: &Receiver<Action>, updates: &Sender<Update>) -> Result<()
             action = todo.recv().fuse() => {
                 // The window has closed.
                 let Ok(action) = action else { return Ok(()) };
+                let refresh_name = matches!(action, Action::SetDeviceName(_));
                 if let Err(e) = act(&polydrop, action).await {
                     updates.send(Update::Refused(sentence(&e))).await?;
+                } else if refresh_name {
+                    updates.send(Update::State(read(&polydrop).await?)).await?;
                 }
             }
         }
@@ -132,15 +145,17 @@ async fn session(todo: &Receiver<Action>, updates: &Sender<Update>) -> Result<()
 }
 
 async fn read(polydrop: &PolyDropProxy<'_>) -> zbus::Result<Snapshot> {
+    let visibility = polydrop.visibility().await?;
+    let capability = polydrop.capabilities().await?.remove(AIRDROP);
     Ok(Snapshot {
         devices: polydrop.devices().await?,
         transfers: polydrop.transfers().await?,
-        visible_until: polydrop
-            .visibility()
-            .await?
-            .get(QUICK_SHARE)
-            .copied()
-            .unwrap_or(0),
+        visible_until: visibility.get(QUICK_SHARE).copied().unwrap_or(0),
+        airdrop_until: visibility.get(AIRDROP).copied().unwrap_or(0),
+        airdrop_status: polydrop.airdrop_status().await?,
+        quick_share_enabled: polydrop.quick_share_enabled().await?,
+        airdrop_enabled: polydrop.airdrop_enabled().await?,
+        airdrop_problem: capability.and_then(|c| c.reason),
         device_name: polydrop.device_name().await?,
         download_dir: polydrop.download_dir().await?,
         history_enabled: polydrop.history_enabled().await?,
@@ -155,6 +170,14 @@ fn text(path: &Path) -> Result<&str> {
 
 async fn act(polydrop: &PolyDropProxy<'_>, action: Action) -> Result<()> {
     match action {
+        Action::SetQuickShare(on) => polydrop.set_quick_share_enabled(on).await?,
+        Action::SetAirDrop(on) => polydrop.set_airdrop_enabled(on).await?,
+        Action::ShowAirDrop(seconds) => {
+            polydrop.set_visibility(AIRDROP, seconds).await?;
+            if seconds != 0 {
+                polydrop.start_discovery(AIRDROP).await?;
+            }
+        }
         Action::ShowFor(seconds) => polydrop.set_visibility(QUICK_SHARE, seconds).await?,
         Action::Accept(id) => polydrop.accept_transfer(&id).await?,
         Action::Reject(id) => polydrop.reject_transfer(&id).await?,

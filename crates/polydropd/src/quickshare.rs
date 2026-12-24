@@ -156,15 +156,16 @@ async fn forward_devices(
     }
 }
 
+/// The network may also keep devices apart, so this does not blame the phone.
+const BLUETOOTH_ONLY: &str = "Only in Bluetooth range. Connect both devices to the same Wi-Fi.";
+
 fn device_event(device: EndpointInfo) -> Option<Event> {
     // The engine reports a device that has gone by leaving out its name.
     let Some(name) = device.name else {
         return Some(Event::DeviceGone(device.id));
     };
-    // Reachable over Bluetooth only. Sending needs a shared network in phase 1.
-    if device.ip.as_deref() == Some("ble") {
-        return None;
-    }
+    // Sending needs a shared network in phase 1. Say so instead of hiding the phone.
+    let problem = (device.ip.as_deref() == Some("ble")).then(|| BLUETOOTH_ONLY.to_owned());
     let kind = match device.rtype {
         Some(DeviceType::Phone) => "phone",
         Some(DeviceType::Tablet) => "tablet",
@@ -176,6 +177,7 @@ fn device_event(device: EndpointInfo) -> Option<Event> {
         name,
         kind: kind.into(),
         protocol: QUICK_SHARE.into(),
+        problem,
     }))
 }
 
@@ -226,6 +228,7 @@ fn message_event(message: ChannelMessage) -> Option<Event> {
     match message.state? {
         EngineState::WaitingForUserConsent => Some(match meta.files {
             Some(files) if meta.text_type.is_none() => Event::Requested(Request {
+                protocol: QUICK_SHARE,
                 engine_id: id,
                 device: meta
                     .source
@@ -271,11 +274,14 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_only_phones_are_not_offered() {
-        assert!(device_event(found("ble")).is_none());
+    fn bluetooth_only_phones_say_what_to_do() {
+        assert!(matches!(
+            device_event(found("ble")),
+            Some(Event::DeviceFound(d)) if d.problem.as_deref() == Some(BLUETOOTH_ONLY)
+        ));
         assert!(matches!(
             device_event(found("10.0.0.2")),
-            Some(Event::DeviceFound(d)) if d.kind == "phone"
+            Some(Event::DeviceFound(d)) if d.kind == "phone" && d.problem.is_none()
         ));
     }
 

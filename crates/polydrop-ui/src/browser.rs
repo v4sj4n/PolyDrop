@@ -140,6 +140,7 @@ impl Window {
                             .icon(IconName::ArrowUp)
                             .label("Up")
                             .disabled(parent.is_none())
+                            .when(parent.is_some(), |button| button.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let (Some(b), Some(p)) = (&mut this.browser, &parent) {
                                     b.open(p.clone());
@@ -202,6 +203,7 @@ impl Window {
                     .border_color(border)
                     .child(
                         Button::new("close-browser")
+                            .cursor_pointer()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.browser = None;
@@ -213,6 +215,7 @@ impl Window {
                             .primary()
                             .label(confirm)
                             .disabled(!ready)
+                            .when(ready, |button| button.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(b) = this.browser.take() {
                                     let action = match b.purpose {

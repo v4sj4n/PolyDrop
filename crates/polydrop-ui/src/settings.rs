@@ -2,7 +2,7 @@
 
 use gpui::{
     AppContext, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription,
-    div,
+    div, prelude::FluentBuilder,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -17,26 +17,54 @@ use crate::window::{Window, card, clipped, heading};
 /// Open while the settings page is shown.
 pub struct Settings {
     name: Entity<InputState>,
+    shown: String,
+    submitted: Option<String>,
     _enter: Subscription,
 }
 
 impl Settings {
     pub fn new(name: &str, window: &mut gpui::Window, cx: &mut Context<Window>) -> Self {
-        let name = SharedString::from(name.to_owned());
+        let shown = name.to_owned();
+        let name = SharedString::from(shown.clone());
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let _enter = cx.subscribe(&name, |this: &mut Window, _, event, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.save_name(cx);
             }
         });
-        Self { name, _enter }
+        Self {
+            name,
+            _enter,
+            shown,
+            submitted: None,
+        }
+    }
+
+    pub fn sync_name(
+        &mut self,
+        current: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Window>,
+    ) {
+        if current == self.shown {
+            return;
+        }
+        let draft = self.name.read(cx).value().to_string();
+        if draft == self.shown || self.submitted.as_ref() == Some(&draft) {
+            self.name.update(cx, |input, cx| {
+                input.set_value(current.to_owned(), window, cx)
+            });
+        }
+        self.shown = current.to_owned();
+        self.submitted = None;
     }
 }
 
 impl Window {
     fn save_name(&mut self, cx: &mut Context<Self>) {
-        if let Some(settings) = &self.settings {
+        if let Some(settings) = &mut self.settings {
             let name = settings.name.read(cx).value().to_string();
+            settings.submitted = Some(name.clone());
             self.act(Action::SetDeviceName(name), cx);
         }
     }
@@ -56,6 +84,7 @@ impl Window {
                     .child(div().text_2xl().font_semibold().child("Settings"))
                     .child(
                         Button::new("close-settings")
+                            .cursor_pointer()
                             .ghost()
                             .icon(IconName::ArrowLeft)
                             .label("Back")
@@ -80,6 +109,7 @@ impl Window {
                             )
                             .child(
                                 Button::new("save-name")
+                                    .cursor_pointer()
                                     .primary()
                                     .label("Save")
                                     .on_click(cx.listener(|this, _, _, cx| this.save_name(cx))),
@@ -89,6 +119,33 @@ impl Window {
                         "Shown as “{}”. Leave blank to use the computer’s name.",
                         self.state.device_name
                     ))),
+            )
+            .child(
+                v_flex().gap_2()
+                    .child(h_flex().justify_between()
+                        .child(heading("Quick Share"))
+                        .child(Switch::new("quick-share")
+                            .cursor_pointer()
+                            .accessibility_label("Enable Quick Share")
+                            .color(cx.theme().accent_foreground)
+                            .checked(self.state.quick_share_enabled)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| this.act(Action::SetQuickShare(*on), cx)))))
+                    .child(note("Exchange files with Android phones on the same Wi-Fi. Turning it off hides this computer and stops running Quick Share transfers.".into())),
+            )
+            .child(
+                v_flex().gap_2()
+                    .child(h_flex().justify_between()
+                        .child(heading("AirDrop · Experimental"))
+                        .when(self.state.airdrop_problem.is_none() || self.state.airdrop_enabled, |row| {
+                            row.child(Switch::new("airdrop")
+                                .cursor_pointer()
+                                .accessibility_label("Enable experimental AirDrop")
+                                .color(cx.theme().accent_foreground)
+                                .checked(self.state.airdrop_enabled)
+                                .on_change(cx.listener(|this, on: &bool, _, cx| this.act(Action::SetAirDrop(*on), cx))))
+                        }))
+                    .child(note(self.state.airdrop_problem.clone().unwrap_or_else(||
+                        "Adds a separate 10-minute control for Apple devices. Starting AirDrop makes this Mac visible to everyone nearby and may slow Wi-Fi.".into()))),
             )
             .child(
                 v_flex().gap_2().child(heading("Download folder")).child(
@@ -108,6 +165,7 @@ impl Window {
                             )
                             .child(
                                 Button::new("change-folder")
+                                    .cursor_pointer()
                                     .small()
                                     .label("Change")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -127,6 +185,7 @@ impl Window {
                             .child(heading("Transfer history"))
                             .child(
                                 Switch::new("history")
+                                    .cursor_pointer()
                                     .accessibility_label("Remember the last 100 transfers")
                                     .color(cx.theme().accent_foreground)
                                     .checked(self.state.history_enabled)
@@ -141,6 +200,7 @@ impl Window {
                     .child(
                         h_flex().child(
                             Button::new("clear-history")
+                                .cursor_pointer()
                                 .small()
                                 .label("Clear history")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -150,7 +210,7 @@ impl Window {
                     ),
             )
             .child(note(format!(
-                "PolyDrop {} · GPL-3.0\nQuick Share engine by asulwer/rquickshare",
+                "PolyDrop {} · GPL-3.0\nQuick Share by asulwer/rquickshare · AirDrop by Owly",
                 env!("CARGO_PKG_VERSION")
             )))
     }
@@ -174,6 +234,7 @@ impl Window {
             .border_color(cx.theme().border)
             .child(
                 Button::new("settings")
+                    .cursor_pointer()
                     .ghost()
                     .icon(IconName::Settings)
                     .label("Settings")
