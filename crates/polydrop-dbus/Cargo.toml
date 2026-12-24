@@ -1,0 +1,13 @@
+[package]
+name = "polydrop-dbus"
+description = "The D-Bus interface shared by the PolyDrop service and its clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The derives of zbus expand to code that names it.
+serde = { version = "1", features = ["derive"] }
+zbus.workspace = true

@@ -1,0 +1,21 @@
+[package]
+name = "polydrop-ui"
+description = "The PolyDrop desktop app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel = "2"
+directories = "6"
+futures-util.workspace = true
+# Exact versions: GPUI is before 1.0, and gpui-component needs this very release.
+gpui = "=0.3.0"
+gpui-component = "=1.1.0"
+gpui-kit-assets = "=1.1.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+polydrop-dbus.workspace = true
+zbus.workspace = true

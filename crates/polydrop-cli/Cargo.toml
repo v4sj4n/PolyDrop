@@ -1,0 +1,20 @@
+[package]
+name = "polydrop-cli"
+description = "The polydrop command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "polydrop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+futures-util.workspace = true
+polydrop-dbus.workspace = true
+tokio.workspace = true
+zbus = { workspace = true, features = ["tokio"] }

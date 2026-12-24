@@ -1,0 +1,8 @@
+[Unit]
+Description=PolyDrop file sharing service
+
+[Service]
+Type=dbus
+BusName=io.github.v4sj4n.PolyDrop
+ExecStart=/usr/bin/polydropd
+Restart=on-failure

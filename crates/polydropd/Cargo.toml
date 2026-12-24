@@ -1,0 +1,22 @@
+[package]
+name = "polydropd"
+description = "The PolyDrop background service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+directories = "6"
+futures-util.workspace = true
+polydrop-dbus.workspace = true
+rqs_lib = { path = "../../vendor/quickshare/core_lib" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio.workspace = true
+toml = "1"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { workspace = true, features = ["tokio"] }
