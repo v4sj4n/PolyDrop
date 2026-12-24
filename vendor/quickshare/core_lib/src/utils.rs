@@ -457,6 +457,65 @@ pub fn create_unique_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, s
     }
 }
 
+/// A file that is still being received, under a hidden temporary name. It is
+/// deleted when dropped, so a transfer that fails or is cancelled leaves
+/// nothing behind. After a crash the name says what may be deleted.
+#[derive(Debug)]
+pub struct PartFile {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl PartFile {
+    pub const PREFIX: &'static str = ".quickshare-";
+    pub const SUFFIX: &'static str = ".part";
+
+    pub fn create(dir: &Path) -> std::io::Result<Self> {
+        let name = format!(
+            "{}{:016x}{}",
+            Self::PREFIX,
+            rand::random::<u64>(),
+            Self::SUFFIX
+        );
+        let (path, file) = create_unique_file(dir, &name)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+        })
+    }
+
+    pub fn file(&self) -> Option<&std::fs::File> {
+        self.file.as_ref()
+    }
+
+    /// Gives the complete file its real name in `dir`, or the next free one.
+    pub fn save_as(mut self, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+        // Windows cannot rename a file that is open.
+        self.file = None;
+        // Creating the name first reserves it. Only that empty file of our own
+        // is then replaced, never one that was already there.
+        let (path, reserved) = create_unique_file(dir, name)?;
+        drop(reserved);
+        if let Err(e) = std::fs::rename(&self.path, &path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(path)
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        self.file = None;
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            // It has its real name by now.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("Could not delete an incomplete file: {e}"),
+        }
+    }
+}
+
 /// Tags a received file the way Windows tags a download: a `Zone.Identifier`
 /// stream with zone 3 (Internet). Without it a received `.exe` or script runs
 /// with no SmartScreen prompt and Office opens received documents outside
@@ -830,6 +889,35 @@ mod tests {
         assert_eq!(sanitize_file_name("COM1.log"), "_COM1.log");
         assert_eq!(sanitize_file_name("COMPUTER.txt"), "COMPUTER.txt");
         assert_eq!(sanitize_file_name("résumé.pdf"), "résumé.pdf");
+    }
+
+    #[test]
+    fn a_part_file_is_deleted_unless_it_is_saved() {
+        let dir = std::env::temp_dir().join(format!("rqs-part-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let part = PartFile::create(&dir).unwrap();
+        assert!(names()[0].starts_with(PartFile::PREFIX));
+        assert!(names()[0].ends_with(PartFile::SUFFIX));
+        drop(part);
+        assert!(names().is_empty());
+
+        std::fs::write(dir.join("same.txt"), "old").unwrap();
+        let part = PartFile::create(&dir).unwrap();
+        std::io::Write::write_all(&mut part.file().unwrap(), b"new").unwrap();
+        let path = part.save_as(&dir, "same.txt").unwrap();
+        assert_eq!(names(), ["1_same.txt", "same.txt"]);
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.join("same.txt")).unwrap(), b"old");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

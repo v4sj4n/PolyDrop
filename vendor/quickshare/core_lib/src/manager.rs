@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::Sender;
 use tokio::sync::mpsc::Receiver;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
 use crate::channel::{ChannelDirection, ChannelMessage};
 use crate::errors::AppError;
-use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, State};
+use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, State, Visibility};
 use crate::qr::QrPeers;
 use crate::utils::RemoteDeviceInfo;
 
@@ -56,6 +57,9 @@ pub struct TcpServer {
     /// back. Out of handles, accept() waits on this rather than spinning or
     /// sleeping: a connection closing is what frees one.
     connection_closed: Arc<tokio::sync::Notify>,
+    /// New connections are refused while this is `Invisible`. Ones that are
+    /// already open carry on.
+    visibility: watch::Receiver<Visibility>,
 }
 
 /// Takes a send's id out of `outbound_inflight` when dropped.
@@ -162,6 +166,7 @@ impl TcpServer {
         sender: Sender<ChannelMessage>,
         connect_receiver: Receiver<SendInfo>,
         qr_peers: QrPeers,
+        visibility: watch::Receiver<Visibility>,
     ) -> Result<Self, anyhow::Error> {
         Ok(Self {
             endpoint_id,
@@ -171,6 +176,7 @@ impl TcpServer {
             qr_peers,
             outbound_inflight: Arc::new(Mutex::new(HashSet::new())),
             connection_closed: Arc::new(tokio::sync::Notify::new()),
+            visibility,
         })
     }
 
@@ -234,6 +240,10 @@ impl TcpServer {
                 r = self.tcp_listener.accept() => {
                     match r {
                         Ok((socket, remote_addr)) => {
+                            if *self.visibility.borrow() == Visibility::Invisible {
+                                debug!("{INNER_NAME}: refused a connection while hidden");
+                                continue;
+                            }
                             let remote_addr = normalize_addr(remote_addr);
                             trace!("{INNER_NAME}: new client: {remote_addr}");
                             let esender = self.sender.clone();
@@ -539,6 +549,44 @@ impl TcpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_hidden_server_refuses_new_connections() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sender, _keep) = tokio::sync::broadcast::channel(8);
+        let (_send, connect_receiver) = tokio::sync::mpsc::channel(1);
+        let (visibility, receiver) = watch::channel(Visibility::Invisible);
+        let mut server = TcpServer::new(
+            *b"test",
+            listener,
+            sender,
+            connect_receiver,
+            QrPeers::default(),
+            receiver,
+        )
+        .unwrap();
+        let ctk = CancellationToken::new();
+        let task = tokio::spawn({
+            let ctk = ctk.clone();
+            async move { server.run(ctk).await }
+        });
+
+        let mut hidden = TcpStream::connect(addr).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(2), hidden.read_u8()).await;
+        assert!(read.expect("the connection stays open").is_err());
+
+        visibility.send_replace(Visibility::Visible);
+        let mut visible = TcpStream::connect(addr).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_millis(200), visible.read_u8()).await;
+        assert!(read.is_err(), "the connection was closed");
+
+        ctk.cancel();
+        task.await.unwrap().unwrap();
+    }
 
     #[test]
     fn a_reset_connection_does_not_stop_the_server() {

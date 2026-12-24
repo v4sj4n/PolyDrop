@@ -87,7 +87,7 @@ mod utils;
 pub use hdl::bluez_experimental;
 pub use hdl::{EndpointInfo, OutboundPayload, State, TextPayloadType, Visibility};
 pub use manager::SendInfo;
-pub use utils::{device_name, truncate_device_name, DeviceType, MAX_DEVICE_NAME_LEN};
+pub use utils::{device_name, truncate_device_name, DeviceType, PartFile, MAX_DEVICE_NAME_LEN};
 
 pub mod sharing_nearby {
     include!(concat!(env!("OUT_DIR"), "/sharing.nearby.rs"));
@@ -232,6 +232,7 @@ impl RQS {
             self.message_sender.clone(),
             send_channel.1,
             self.qr_peers.clone(),
+            self.visibility_receiver.clone(),
         )?;
         let ctk = ctoken.clone();
         tracker.spawn(async move {

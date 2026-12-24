@@ -65,9 +65,8 @@ use crate::securemessage::{
 };
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
-    create_unique_file, decode_point, derive_d2d_keys, encode_point, gen_ecdsa_keypair, gen_random,
-    get_download_dir, sanitize_file_name, to_four_digit_string, D2DKeys, DeviceType,
-    RemoteDeviceInfo,
+    decode_point, derive_d2d_keys, encode_point, gen_ecdsa_keypair, gen_random, get_download_dir,
+    sanitize_file_name, to_four_digit_string, D2DKeys, DeviceType, PartFile, RemoteDeviceInfo,
 };
 use crate::{location_nearby_connections, sharing_nearby};
 
@@ -1651,7 +1650,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
 
                         // Files are only opened once the user accepts; a
                         // chunk before that is the peer skipping consent.
-                        let Some(file) = file_internal.file.as_ref() else {
+                        let Some(file) = file_internal.part.as_ref().and_then(PartFile::file)
+                        else {
                             return Err(anyhow!(
                                 "file payload {payload_id} arrived before the transfer was accepted"
                             ));
@@ -1716,7 +1716,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                                     file_internal.total_size
                                 ));
                             }
-                            self.state.transferred_files.remove(&payload_id);
+                            if let Some(info) = self.state.transferred_files.remove(&payload_id) {
+                                if let Some(part) = info.part {
+                                    let path = part.save_as(&info.file_url, &info.name)?;
+                                    #[cfg(target_os = "windows")]
+                                    crate::utils::mark_as_downloaded(&path);
+                                    if let Some(saved) = path.file_name() {
+                                        self.state.saved_files[info.saved_index] =
+                                            saved.to_string_lossy().into_owned();
+                                    }
+                                }
+                            }
                             if self.state.transferred_files.is_empty() {
                                 info!("Transfer finished");
                                 self.update_state(
@@ -2057,6 +2067,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                     bytes_transferred: 0,
                     total_size: file.size(),
                     file: None,
+                    part: None,
                 };
                 total_bytes += info.total_size as u64;
                 self.state.transferred_files.insert(file.payload_id(), info);
@@ -2223,15 +2234,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         for id in ids {
             let mfi = self.state.transferred_files.get_mut(&id).unwrap();
 
-            let (path, file) = create_unique_file(&dir, &mfi.name)?;
-            info!("Created file: {path:?}");
-            #[cfg(target_os = "windows")]
-            crate::utils::mark_as_downloaded(&path);
-            if let Some(saved) = path.file_name() {
-                self.state.saved_files[mfi.saved_index] = saved.to_string_lossy().into_owned();
-            }
-            mfi.file_url = path;
-            mfi.file = Some(file);
+            mfi.part = Some(PartFile::create(&dir)?);
+            mfi.file_url = dir.clone();
         }
 
         let frame = sharing_nearby::Frame {

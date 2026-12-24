@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::TextPayloadType;
-use crate::utils::RemoteDeviceInfo;
+use crate::utils::{PartFile, RemoteDeviceInfo};
 
 #[derive(Debug, Default)]
 pub struct InternalFileInfo {
@@ -13,11 +13,14 @@ pub struct InternalFileInfo {
     /// prefix), and its slot in `saved_files`. Unused outbound.
     pub name: String,
     pub saved_index: usize,
-    /// Inbound: empty until the file is created at accept time.
+    /// Inbound: the folder it is saved in, empty until accept time.
     pub file_url: PathBuf,
     pub bytes_transferred: i64,
     pub total_size: i64,
+    /// Outbound only.
     pub file: Option<File>,
+    /// Inbound: where the bytes go until the file is complete.
+    pub part: Option<PartFile>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
