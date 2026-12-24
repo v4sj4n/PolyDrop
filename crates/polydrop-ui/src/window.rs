@@ -10,7 +10,10 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{ActiveTheme, Sizable, StyledExt, TitleBar, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme, Icon, Sizable, StyledExt, TitleBar, h_flex, tooltip::Tooltip, v_flex,
+};
+use gpui_kit_assets::IconName;
 
 use crate::browser::Browser;
 use crate::client::{Action, Snapshot, Update};
@@ -133,7 +136,14 @@ impl Render for Window {
                 matches!(window.window_decorations(), Decorations::Client { .. }),
                 |page| {
                     page.child(
-                        TitleBar::new().child(div().text_sm().font_medium().child("PolyDrop")),
+                        TitleBar::new().child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Icon::new(IconName::Send).text_color(theme.accent_foreground),
+                                )
+                                .child(div().text_sm().font_semibold().child("PolyDrop")),
+                        ),
                     )
                 },
             );
@@ -143,10 +153,23 @@ impl Render for Window {
                 v_flex()
                     .flex_1()
                     .p_6()
+                    .gap_3()
                     .items_center()
                     .justify_center()
                     .text_center()
-                    .child(reason.clone()),
+                    .child(
+                        Icon::new(IconName::RadioTower)
+                            .size(px(36.))
+                            .text_color(theme.accent_foreground),
+                    )
+                    .child(heading("PolyDrop"))
+                    .child(
+                        div()
+                            .max_w(px(340.))
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(reason.clone()),
+                    ),
             );
         }
         if let Some(browser) = &self.browser {
@@ -157,7 +180,9 @@ impl Render for Window {
             .w_full()
             .max_w(px(640.))
             .mx_auto()
-            .p_4()
+            .px_5()
+            .pt_4()
+            .pb_5()
             .gap_5()
             .when_some(self.problem.clone(), |this, problem| {
                 this.child(self.render_problem(&problem, cx))
@@ -165,11 +190,17 @@ impl Render for Window {
         if let Some(settings) = &self.settings {
             return page.child(scrolling(content.child(self.render_settings(settings, cx))));
         }
+        let (active, history) = self.render_transfers(cx);
+        let size = window.viewport_size();
+        let visibility = self.render_visibility(size.width >= px(420.), cx);
+        // In a short window, keep the incoming code and decision buttons in view.
+        let content = if size.height < px(540.) {
+            content.children(active).child(visibility)
+        } else {
+            content.child(visibility).children(active)
+        };
         page.child(scrolling(
-            content
-                .child(self.render_visibility(cx))
-                .child(self.render_devices(cx))
-                .child(self.render_transfers(cx)),
+            content.child(self.render_devices(cx)).children(history),
         ))
         .child(self.render_footer(cx))
     }
@@ -187,14 +218,25 @@ fn scrolling(content: Div) -> impl IntoElement {
 pub fn card(cx: &App) -> Div {
     div()
         .w_full()
-        .p_3()
-        .rounded_lg()
+        .p_4()
+        .bg(cx.theme().group_box)
+        .rounded(cx.theme().radius_lg)
         .border_1()
         .border_color(cx.theme().border)
 }
 
 pub fn heading(text: &'static str) -> Div {
-    div().text_sm().font_semibold().child(text)
+    div().text_lg().font_semibold().child(text)
+}
+
+/// Keep names and paths readable on narrow windows.
+pub fn clipped(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .child(text.clone())
+        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
 }
 
 pub fn now() -> u64 {

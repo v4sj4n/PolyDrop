@@ -7,11 +7,12 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Sizable, StyledExt, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::browser::{Browser, Purpose};
 use crate::client::Action;
-use crate::window::{Window, card, heading};
+use crate::window::{Window, card, clipped, heading};
 
 /// Open while the settings page is shown.
 pub struct Settings {
@@ -52,11 +53,12 @@ impl Window {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(div().text_lg().font_semibold().child("Settings"))
+                    .child(div().text_2xl().font_semibold().child("Settings"))
                     .child(
                         Button::new("close-settings")
-                            .small()
-                            .label("Done")
+                            .ghost()
+                            .icon(IconName::ArrowLeft)
+                            .label("Back")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings = None;
                                 cx.notify();
@@ -66,7 +68,7 @@ impl Window {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(heading("Name shown to other devices"))
+                    .child(heading("Device name"))
                     .child(
                         h_flex()
                             .gap_2()
@@ -78,53 +80,63 @@ impl Window {
                             )
                             .child(
                                 Button::new("save-name")
+                                    .primary()
                                     .label("Save")
                                     .on_click(cx.listener(|this, _, _, cx| this.save_name(cx))),
                             ),
                     )
                     .child(note(format!(
-                        "Now \"{}\". Leave it empty to use this computer's own name.",
+                        "Shown as “{}”. Leave blank to use the computer’s name.",
                         self.state.device_name
                     ))),
             )
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(heading("Received files are saved in"))
-                    .child(
-                        card(cx).child(
-                            h_flex()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(self.state.download_dir.clone()),
-                                )
-                                .child(Button::new("change-folder").small().label("Change").on_click(
-                                    cx.listener(|this, _, _, cx| {
+                v_flex().gap_2().child(heading("Download folder")).child(
+                    card(cx).child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                Icon::new(IconName::Folder)
+                                    .text_color(cx.theme().accent_foreground),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child(clipped("folder", self.state.download_dir.clone())),
+                            )
+                            .child(
+                                Button::new("change-folder")
+                                    .small()
+                                    .label("Change")
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.browser = Some(Browser::new(Purpose::DownloadFolder));
                                         cx.notify();
-                                    }),
-                                )),
-                        ),
+                                    })),
+                            ),
                     ),
+                ),
             )
             .child(
                 v_flex()
                     .gap_2()
-                    .child(heading("History"))
                     .child(
-                        Switch::new("history")
-                            .label("Remember the last 100 transfers")
-                            .checked(self.state.history_enabled)
-                            .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                this.act(Action::SetHistory(*on), cx);
-                            })),
+                        h_flex()
+                            .justify_between()
+                            .child(heading("Transfer history"))
+                            .child(
+                                Switch::new("history")
+                                    .accessibility_label("Remember the last 100 transfers")
+                                    .color(cx.theme().accent_foreground)
+                                    .checked(self.state.history_enabled)
+                                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                        this.act(Action::SetHistory(*on), cx);
+                                    })),
+                            ),
                     )
                     .child(note(
-                        "Names, sizes and results only, never the files themselves.".into(),
+                        "Save names, sizes and results for the last 100 transfers.".into(),
                     ))
                     .child(
                         h_flex().child(
@@ -138,7 +150,7 @@ impl Window {
                     ),
             )
             .child(note(format!(
-                "PolyDrop {}. Free software under GPL-3.0. Quick Share engine: asulwer/rquickshare.",
+                "PolyDrop {} · GPL-3.0\nQuick Share engine by asulwer/rquickshare",
                 env!("CARGO_PKG_VERSION")
             )))
     }
@@ -146,15 +158,24 @@ impl Window {
     /// The bar below the main page.
     pub fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         h_flex()
-            .px_4()
-            .py_2()
-            .justify_end()
+            .px_5()
+            .py_3()
+            .gap_2()
+            .bg(cx.theme().group_box)
+            .text_sm()
+            .child(Icon::new(IconName::Monitor).text_color(cx.theme().muted_foreground))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(clipped("computer-name", self.state.device_name.clone())),
+            )
             .border_t_1()
             .border_color(cx.theme().border)
             .child(
                 Button::new("settings")
-                    .small()
                     .ghost()
+                    .icon(IconName::Settings)
                     .label("Settings")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let name = this.state.device_name.clone();
