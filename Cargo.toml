@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The engine has a workspace of its own, and the phone tester is standalone.
+exclude = ["vendor/quickshare", "bench/phone-test"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/v4sj4n/PolyDrop"
+
+[workspace.dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
+polydrop-dbus = { path = "crates/polydrop-dbus" }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+zbus = "6.8"
+
+[profile.release]
+lto = "thin"

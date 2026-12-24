@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=io.github.v4sj4n.PolyDrop
+Exec=/usr/bin/polydropd
+SystemdService=polydropd.service
