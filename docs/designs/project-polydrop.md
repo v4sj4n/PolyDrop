@@ -174,7 +174,7 @@ Two conclusions follow:
 
 **`polydropd`** handles all Quick Share file and network access. It starts on demand through D-Bus, runs as a systemd user service and stays until the user logs out. It creates its own transfer IDs, because the engine reuses one ID for every Bluetooth transfer.
 
-**The Quick Share engine** is asulwer's fork, imported into the repository with its history and linked into `polydropd`. It is pinned to commit `942de161ff420d9f38944fecf559dcb381ee59fe`. PolyDrop carries a short list of changes and offers each one upstream.
+**The Quick Share engine** is asulwer's fork, imported into the repository and linked into `polydropd`. It is pinned to commit `942de161ff420d9f38944fecf559dcb381ee59fe`. PolyDrop carries a short list of changes and offers each one upstream.
 
 **The AirDrop module** hides its back end behind one internal interface: check readiness, discover, send, report a request, answer it, cancel, and hold or release the radio.
 
@@ -206,10 +206,11 @@ Checked against the pinned commit by reading its source. Paths are inside `core_
 | Refuse new Wi-Fi connections while hidden | The server accepts them today. The separate port for accepted transfers stays open | `manager.rs` |
 | Refuse new Bluetooth connections while hidden | Hiding stops advertising, but the Bluetooth listener still accepts | `hdl/blea_recv_linux.rs`, `hdl/blea_l2cap.rs` |
 | Turn off background scanning for nearby alerts | It is on by default and can disturb Bluetooth mice and keyboards | Existing engine setting |
-| Write to a hidden `.part` file, then rename without replacing | Files get their final name on accept, so a crash leaves a broken file that looks complete | `hdl/inbound.rs`, `utils.rs` |
+| Write to a hidden `.part` file, then rename without replacing | Files get their final name on accept, so a crash leaves a broken file that looks complete. A cancelled transfer leaves one too | `hdl/inbound.rs`, `hdl/info.rs`, `utils.rs` |
 | Check free disk space before asking the user | No such check exists | `hdl/inbound.rs` |
 | Decline after 30 seconds without an answer | No timeout exists | `hdl/inbound.rs` |
 | Fail after 30 seconds without data | A lost phone can otherwise hang a transfer forever | `hdl/frame_reader.rs` |
+| Send empty files | The engine never finishes a transfer that has an empty file in it. Until this is fixed, the service refuses them | `hdl/outbound.rs` |
 | Keep names, text and codes out of the default log | The engine logs file names and transfer details | `manager.rs`, `hdl/inbound.rs`, `hdl/outbound.rs` |
 
 In a transfer of several files, files that finished are kept when a later one fails, and the app lists both.
@@ -291,7 +292,7 @@ Received files go to the user's download folder.
 
 ### Interfaces
 
-*   **Desktop app (GPUI).** One window: device list, running transfers, recent files, and a settings page. Dropping files on a device sends them, and a file picker does the same. Closing the window ends its process, not the service.
+*   **Desktop app (GPUI).** One window: device list, running transfers, recent files, and a settings page. Dropping files on a device sends them, and a file browser does the same. The window does not depend on a desktop environment: it uses no GTK, Qt, tray icon or desktop portal, and draws its own file browser. It draws a title bar only where the desktop or window manager does not. Closing the window ends its process, not the service.
 *   **Command line (`polydrop`).** `devices`, `send`, `visible 10m`, `hide`, `status`, `watch`, `accept ID`, `reject ID`, `cancel ID` and `doctor`. If two devices share a name, `send` asks for the ID. `doctor` reports the firewall, Bluetooth, the Wi-Fi band and AirDrop readiness, and prints a suggested fix. It changes nothing.
 
 These two come last, in milestone 9:
@@ -364,7 +365,7 @@ The author decided the first two. The others were rejected while drafting, and t
 | The engine does not work with the Samsung | Milestone 1 finds out first and ends with a decision |
 | AirDrop fails on the test Macs | Ship phase 1, then go to phase 3 |
 | The two kernel fixes AirDrop needs on Macs are not merged | `Capabilities` reports the missing support. No custom kernel is shipped |
-| The fork goes quiet or has a security bug | Its history is in this repository, so PolyDrop can carry the fix |
+| The fork goes quiet or has a security bug | Its source is in this repository, so PolyDrop can carry the fix |
 | Google, Samsung or Apple change a protocol | `bench/RESULTS.md` records phone software versions, and each release repeats the phone tests |
 | Owly's library changes before 1.0 | Pin an exact version behind the internal interface |
 
@@ -477,7 +478,7 @@ Paths are relative to the root of the PolyDrop repository unless the heading say
 
 #### 2. Quick Share engine: `vendor/quickshare/` (Create, then Modify)
 
-*   **`vendor/quickshare/`** [2]: import asulwer's repository with `git subtree add`, without `--squash`, at the commit named under Components. Only `core_lib`, the engine, is built.
+*   **`vendor/quickshare/`** [2]: import asulwer's repository with `git subtree add --squash`, at the commit named under Components. The commit's ID is in the import commit, and its history stays upstream. Only `core_lib`, the engine, is built.
 *   **`vendor/quickshare/POLYDROP-CHANGES.md`** (Create) [2]: each change, its date and its upstream pull request. GPL-3.0 section 5(a) requires a dated notice that the work was modified.
 *   **Files under `vendor/quickshare/core_lib/src/`** (Modify) [2, 3]: as listed in the "Where" column of [Changes to the engine](#changes-to-the-engine).
 *   **`vendor/quickshare/core_lib/src/hdl/tests.rs`** (Modify) [2]: tests for each engine change, and a file transfer speed test marked `#[ignore]`.
@@ -493,6 +494,7 @@ Paths are relative to the root of the PolyDrop repository unless the heading say
 *   **`crates/polydropd/Cargo.toml`**: crate definition.
 *   **`crates/polydropd/src/main.rs`**: startup, removal of leftover `.part` files, and logging to the system journal.
 *   **`crates/polydropd/src/bus.rs`**: the D-Bus interface, and tracking of which clients want discovery.
+*   **`crates/polydropd/src/service.rs`**: the one task that owns the state. It takes commands from D-Bus and events from the engine, one at a time.
 *   **`crates/polydropd/src/state.rs`**: the device list, transfer list, transfer IDs and request limits. Plain data and functions, tested without a network.
 *   **`crates/polydropd/src/visibility.rs`**: one deadline per protocol. Hides on lock and sleep as described under Visibility, and finds the graphical session through `systemd-logind`.
 *   **`crates/polydropd/src/quickshare.rs`**: starts the engine, turns off its nearby alerts, and converts its messages into state changes.
@@ -513,6 +515,8 @@ Paths are relative to the root of the PolyDrop repository unless the heading say
 
 *   **`crates/polydrop-ui/Cargo.toml`**: pins exact versions of GPUI and gpui-component that are confirmed to work together at the start of milestone 2. GPUI is before 1.0, so its API may change between releases.
 *   **`crates/polydrop-ui/src/main.rs`**: opens the window, and accepts file paths from the Nautilus action.
+*   **`crates/polydrop-ui/src/window.rs`**: the window, and what it shows when the service is not running.
+*   **`crates/polydrop-ui/src/browser.rs`**: the file and folder browser.
 *   **`crates/polydrop-ui/src/client.rs`**: keeps a local copy of the service's state from D-Bus.
 *   **`crates/polydrop-ui/src/devices.rs`**: device list, drop targets, file picker and the visibility control.
 *   **`crates/polydrop-ui/src/transfers.rs`**: requests, progress, recent files and the speed hint.

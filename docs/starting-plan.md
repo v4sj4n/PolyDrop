@@ -3,7 +3,17 @@
 *   **Date:** 2026-12-24
 *   **Design:** [project-polydrop.md](designs/project-polydrop.md). Goals, CUJs and milestones below refer to it.
 
-This plan adds a Phase 0 to the design's three phases, because nobody has yet shown the engine working with the test phone. It also splits milestone 2 into smaller steps. No PolyDrop code is written until Phase 0 passes.
+This plan adds a Phase 0 to the design's three phases, because nobody has yet shown the engine working with the test phone. It also splits milestone 2 into smaller steps.
+
+**Changed on 2026-12-24:** the author asked for the code structure first, so that the phone test runs PolyDrop itself. Parts of Phase 1 steps 1 to 5 are therefore built before Phase 0 is done.
+
+| Phase 1 step | State |
+|---|---|
+| 1. File drop | Built, not tried with a real drag. The GPUI window runs on Sway and on X11 without a window manager |
+| 2. Engine, workspace, CI | Done |
+| 3. Engine changes | `.part` files and refusing Wi-Fi connections while hidden are done. The rest are open |
+| 4. Service and command | Done, except hiding on lock and sleep. Not tried with a phone |
+| 5. App window | Done, including a settings page. The safety tests are not complete |
 
 ## Starting point
 
@@ -16,9 +26,9 @@ Checked on 2026-12-24:
 
 ## Phase 0: Prove it works (milestones 1 and 1b)
 
-1.  Build the unmodified fork for ARM Linux, first in a container and then on Aurora.
-2.  Create `bench/RESULTS.md` with blank tables for each test.
-3.  Run the [milestone 1 test steps](designs/project-polydrop.md#milestone-1-test-steps) with the Galaxy on the M4 Pro and the Intel computer, using the fork and then MultiDrop.
+1.  Build PolyDrop on Aurora with the steps in the [README](../README.md), and send a photo each way with the Galaxy.
+2.  Run the [milestone 1 test steps](designs/project-polydrop.md#milestone-1-test-steps) and fill in [the results](../bench/RESULTS.md). `bench/phone-test` runs the unmodified engine from a terminal, so the fork's own app is not needed.
+3.  Repeat on the Intel computer, and then with MultiDrop.
 4.  Alongside that, run steps 1 and 2 of the [milestone 1b test](designs/project-polydrop.md#milestone-1b-test-steps) on Aurora. They only read the Wi-Fi chip and the kernel's AWDL support. The remaining steps need an iPhone and a kernel with both fixes.
 
 **Done when:** the author chooses to build on the fork, contribute to it, adopt MultiDrop, or stop. AirDrop results do not block Phase 1.
