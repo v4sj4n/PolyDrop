@@ -1,8 +1,25 @@
 # PolyDrop
 
-A Linux desktop app that exchanges files with nearby Android phones through Quick Share. Nothing needs to be installed on the phone. AirDrop is planned.
+A Linux desktop app that exchanges files with nearby Android phones through Quick Share. Nothing needs to be installed on the phone. Experimental AirDrop support targets the 16-inch M4 Pro running Aurora Linux. The [first radio test](bench/RESULTS.md#airdrop-on-aurora) failed on kernel 7.3.0-1-99-ARCH.
 
 **Status: early development.** It has only been tested between two computers so far, not with a real phone. See the [design](docs/designs/project-polydrop.md) and the [plan](docs/starting-plan.md).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/devices-dark.png">
+    <img src="docs/screenshots/devices-light.png" width="32%" alt="The main window: a button to show this computer for 10 minutes, and three nearby devices">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/receive-dark.png">
+    <img src="docs/screenshots/receive-light.png" width="32%" alt="A phone asks to send three files. The window shows the code 4827 to compare, with Accept and Decline buttons">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
+    <img src="docs/screenshots/settings-light.png" width="32%" alt="Settings: device name, a switch for Quick Share, a switch for experimental AirDrop, and the download folder">
+  </picture>
+</p>
+
+The devices in these pictures are examples.
 
 ## Try it on Arch Linux (ARM64 or x86_64)
 
@@ -16,7 +33,7 @@ A Linux desktop app that exchanges files with nearby Android phones through Quic
 2.  Get the code and build it:
 
     ```sh
-    git clone -b test https://github.com/v4sj4n/PolyDrop.git
+    git clone https://github.com/v4sj4n/PolyDrop.git
     cd PolyDrop
     cargo build --release
     ```
@@ -33,10 +50,19 @@ A Linux desktop app that exchanges files with nearby Android phones through Quic
     ./target/release/polydrop-ui
     ```
 
-Put the phone and the computer on the same Wi-Fi network. If a firewall is on, allow TCP port 8898 and UDP port 5353.
+5.  To open the app from your launcher with its icon, run this once from the project folder:
+
+    ```sh
+    data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    mkdir -p "$data/icons" "$data/applications"
+    cp -r packaging/icons/hicolor "$data/icons/"
+    sed "s|^Exec=.*|Exec=\"$PWD/target/release/polydrop-ui\"|" packaging/PolyDrop.desktop > "$data/applications/PolyDrop.desktop"
+    ```
+
+Put the phone and computer on the same Wi-Fi network. On a trusted network, allow UDP port 5353 for discovery and TCP port 8898 for incoming transfers. TCP port 8899 lets an accepted Bluetooth transfer switch to the local network.
 
 *   **Phone to computer:** press "Show for 10 minutes", then share a file on the phone with Quick Share and pick the computer.
-*   **Computer to phone:** set Quick Share on the phone to receive from everyone. When the phone appears, drop files on it or press "Choose files".
+*   **Computer to phone:** set Quick Share on the phone to receive from everyone. Drop files directly on the phone's card or press "Choose files". You can also drop files elsewhere in the main window, wait for the phone to appear, then press "Send" beside its name.
 
 Both devices show the same 4-digit code. Decline if the codes differ.
 
@@ -44,11 +70,51 @@ The app needs no particular desktop: it draws its own window and file browser, a
 
 ### From the terminal
 
-`./target/release/polydrop` does the same without a window: `visible 10m`, `hide`, `devices`, `send DEVICE FILE...`, `watch`, `status`, `accept ID`, `reject ID` and `cancel ID`.
+`./target/release/polydrop` does the same without a window: `visible 10m`, `hide`, `devices`, `send DEVICE FILE...`, `watch`, `status`, `accept ID`, `reject ID` and `cancel ID`. `devices` lists each device with its protocol, and includes AirDrop while its window is open.
+
+### Turn a protocol off
+
+Settings has a switch for Quick Share and one for AirDrop. In a terminal, use `./target/release/polydrop quick-share off` and `./target/release/polydrop airdrop off`. Turning one off hides this computer on it, stops its search and cancels its running transfers. The choice is remembered. Quick Share keeps its TCP port open while off, and declines every request.
+
+### Experimental AirDrop on the 16-inch M4 Pro
+
+PolyDrop uses [Owly](https://github.com/t4t5/owly) for file transfers and the separate [Omdrop AWDL helper](https://github.com/netmojo-systems/omdrop-awdl) for the radio. The helper needs an Aurora kernel with working AWDL support. Check the [carrier fix](https://github.com/aurora-silicon/linux/pull/8039) if the transmit test fails or `awdl0` never gains carrier. Having the `awdl` driver parameter alone does not prove the radio works.
+
+On an up-to-date Aurora system, install the helper with `sudo pacman -S --needed omdrop-awdl`. The optional Bluetooth wake advertisement uses BlueZ, python-dbus and python-gobject. Run PolyDrop as your normal desktop user. Leave other AirDrop apps off.
+
+While the AirDrop window is open and an app or command is searching, PolyDrop connects to every Apple device in range to ask for its name.
+
+1. Turn on **AirDrop · Experimental** in Settings. This only enables the controls.
+2. Choose **Show & search for 10 min**. Starting the radio can take several minutes. This makes the Mac visible to everyone nearby and may slow Wi-Fi. Starting AirDrop must wait for active Quick Share transfers.
+3. Set the other device to **Everyone for 10 Minutes**. Choose the AirDrop entry to send files or accept a request to receive them. AirDrop has no comparison code. Device names are unverified, so confirm the recipient separately.
+4. Hiding AirDrop, disabling it or reaching the deadline stops its transfers. Quick Share visibility is independent.
+
+The same controls are available in a terminal. Run these from the build directory with `polydropd` running. The visibility command waits for the radio test to finish.
+
+```sh
+./polydrop airdrop on
+./polydrop --airdrop visible 10m
+./polydrop --airdrop devices
+./polydrop --airdrop send DEVICE FILE
+./polydrop --airdrop hide
+./polydrop airdrop off
+```
+
+Use `./polydrop status` to check both protocols, and `watch`, `accept`, `reject` and `cancel` as usual. If PolyDrop crashes, Omdrop's advertisement can remain until its deadline. To end that window manually, run `pkexec /usr/lib/omdrop/omdrop-discoverable stop`.
 
 ### If something does not work
 
-Run the service with more detail, and keep the output. It contains file names and device names:
+For a slow incoming transfer, check the service terminal. It shows the initial connection, any switch from Bluetooth to LAN, the time to the first file chunk and the total time after acceptance. If it starts on Bluetooth and stays there, check that the phone is still on the same Wi-Fi and can reach TCP port 8899.
+
+If a phone is listed but its button is disabled, PolyDrop found it over Bluetooth but not on the Wi-Fi network. Connect both devices to the same Wi-Fi. Office and guest networks often stop devices from seeing each other. To check, use a home network or another router you control.
+
+To see every device with its protocol and address, and which Apple devices in range did not answer, run the service with `--debug`. The output contains device names:
+
+```sh
+./target/release/polydropd --debug
+```
+
+For detail from inside the Quick Share engine, keep this output. It also contains file names:
 
 ```sh
 RUST_LOG=info,rqs_lib=debug ./target/release/polydropd 2> polydropd.log
@@ -61,7 +127,7 @@ RUST_LOG=info,rqs_lib=debug ./target/release/polydropd 2> polydropd.log
 *   Refusing new Bluetooth connections while hidden. Requests that arrive that way are declined.
 *   Checking for free disk space, and giving up when a phone goes silent without disconnecting.
 *   Text and links, which are declined. Empty files, which cannot be sent.
-*   `polydrop doctor`, an Arch package, and AirDrop.
+*   `polydrop doctor`, an Arch package, and over-the-air verification of AirDrop with an iPhone.
 
 ## Where things are
 
@@ -82,6 +148,6 @@ RUST_LOG=info,rqs_lib=debug ./target/release/polydropd 2> polydropd.log
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE). The Quick Share engine is [asulwer/rquickshare](https://github.com/asulwer/rquickshare), a fork of [Martichou/rquickshare](https://github.com/Martichou/rquickshare), under GPL-3.0-only. The app uses [GPUI](https://github.com/zed-industries/gpui) and [gpui-component](https://github.com/longbridge/gpui-kit), under Apache-2.0.
+GPL-3.0-or-later, see [LICENSE](LICENSE). The Quick Share engine is [asulwer/rquickshare](https://github.com/asulwer/rquickshare), a fork of [Martichou/rquickshare](https://github.com/Martichou/rquickshare), under GPL-3.0-only. The AirDrop engine is [owly-airdrop](https://github.com/t4t5/owly) under the [MIT license](crates/polydropd/LICENSE-owly). The app uses [GPUI](https://github.com/zed-industries/gpui) and [gpui-component](https://github.com/longbridge/gpui-kit), under Apache-2.0.
 
 Quick Share and AirDrop are names of their owners. PolyDrop is not affiliated with them.

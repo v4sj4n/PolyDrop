@@ -536,7 +536,7 @@ Paths are relative to the root of the PolyDrop repository unless the heading say
 #### 8. Packaging and measurement
 
 *   **`packaging/polydropd.service`, `packaging/io.github.v4sj4n.PolyDrop.service`** (Create): the systemd user service and the D-Bus file that starts it on demand.
-*   **`packaging/io.github.v4sj4n.PolyDrop.desktop`, `packaging/io.github.v4sj4n.PolyDrop.svg`** (Create): app launcher and icon.
+*   **`packaging/PolyDrop.desktop`, `packaging/icons/hicolor/`** (Create): app launcher and icon.
 *   **`packaging/nautilus/polydrop.py`** (Create) [9]: the "Send with PolyDrop" action. Needs `python-nautilus` as an optional dependency.
 *   **`packaging/arch/PKGBUILD`** (Create) [4]: one `polydrop` package for ARM64 and x86_64, with the programs `polydrop`, `polydropd` and `polydrop-ui`.
 *   **`bench/transfer.sh`** (Create) [3]: alternates `iperf3` and PolyDrop with the same phone. Prints both speeds, their ratio, and the time from accepting to the first byte.
