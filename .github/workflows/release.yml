@@ -1,0 +1,264 @@
+name: Release
+
+# Builds the installers and publishes a release. Start it from the Actions tab:
+# Release > Run workflow. Untick an OS there to release without its installer.
+#
+# The version is <major>.<YY>.<DDD>.<build>, e.g. 1.26.298.42:
+#   major  The [workspace.package] version's first number in Cargo.toml.
+#          Changed by hand only (`pnpm bump major`).
+#   YY     Two-digit year, in UTC, when the run starts.
+#   DDD    Day of the year (1-366), in UTC. 26.298 is October 25, 2026.
+#   build  This workflow's run number. It only goes up, so two releases on the
+#          same day still get increasing versions.
+#
+# The tag, the release, the installer file names, the Windows installer and
+# the version the app shows all read 1.26.298.42. Cargo only takes three
+# numbers, so Cargo.toml gets 1.26.298+42 and Tauri turns the +42 back into the
+# fourth number for the Windows installers.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: >-
+          Tag the commit and publish a GitHub release with the installers.
+          Off: build only, and keep the installers as workflow artifacts.
+        type: boolean
+        default: true
+      # One box per OS, so a release can go out without one whose runners
+      # won't come (macos-latest has sat queued until GitHub gave up on it).
+      # macOS is unticked by default for that reason: tick it to ship a .dmg.
+      linux:
+        description: Build the Linux installers (.deb, .rpm).
+        type: boolean
+        default: true
+      windows:
+        description: Build the Windows installer (-setup.exe).
+        type: boolean
+        default: true
+      macos:
+        description: Build the macOS installer (.dmg, Apple Silicon).
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      cargo_version: ${{ steps.version.outputs.cargo_version }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: matrix
+        name: Pick the OSes to build
+        env:
+          LINUX: ${{ inputs.linux }}
+          WINDOWS: ${{ inputs.windows }}
+          MACOS: ${{ inputs.macos }}
+        run: |
+          entries=()
+          if [ "$LINUX" = "true" ]; then
+            # No AppImage. It bundles all of WebKitGTK and GTK and compresses
+            # them, which made the Linux release take ~40 minutes against a
+            # few for macOS and Windows. Add AppImage back here to ship it
+            # again; rename_build.sh still handles it.
+            entries+=('{"os":"ubuntu-24.04","bundles":"deb,rpm"}')
+          fi
+          if [ "$MACOS" = "true" ]; then
+            # Apple Silicon. macos-13 (the Intel image) was retired: its jobs
+            # sat queued for 24h and were cancelled, never running. No
+            # `bundles`, so Tauri builds every macOS format.
+            entries+=('{"os":"macos-latest"}')
+          fi
+          if [ "$WINDOWS" = "true" ]; then
+            # Only the -setup.exe (NSIS). The .msi installed the same app; the
+            # .exe is smaller and, with installMode "both" in tauri.conf.json,
+            # offers the same Program Files install for all users.
+            entries+=('{"os":"windows-latest","bundles":"nsis"}')
+          fi
+          if [ ${#entries[@]} -eq 0 ]; then
+            echo "::error::no OS selected; tick at least one of Linux, Windows and macOS"
+            exit 1
+          fi
+          matrix="{\"include\":[$(IFS=,; echo "${entries[*]}")]}"
+          echo "matrix ${matrix}"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+
+      - uses: actions/checkout@v7
+      - id: version
+        name: Work out the version
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ "$PUBLISH" = "true" ] && [ "$GITHUB_REF" != "refs/heads/master" ]; then
+            echo "::error::releases are published from master only; untick publish to build ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+
+          major=$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
+            | sed -n 's/^version *= *"\([0-9]\{1,\}\)\..*"/\1/p' | head -n1)
+          if [ -z "$major" ]; then
+            echo "::error::could not read the major version from [workspace.package] in Cargo.toml"
+            exit 1
+          fi
+          # A Windows file version caps each number at 65535. (The .msi capped
+          # the first two at 255, but no .msi is built any more.)
+          if [ "$major" -gt 65535 ]; then
+            echo "::error::major version ${major} is over 65535, the most a Windows file version allows"
+            exit 1
+          fi
+          if [ "$RUN_NUMBER" -gt 65535 ]; then
+            echo "::error::run number ${RUN_NUMBER} is over 65535, the most a Windows file version allows"
+            exit 1
+          fi
+
+          yy=$(date -u +%y)
+          ddd=$(date -u +%j)
+          # 10# reads them as decimal, so the leading zeros of a day like 009
+          # aren't taken for octal and don't end up in the version.
+          date_part="${major}.$((10#${yy})).$((10#${ddd}))"
+          version="${date_part}.${RUN_NUMBER}"
+          cargo_version="${date_part}+${RUN_NUMBER}"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/v${version}" > /dev/null; then
+            echo "::error::tag v${version} already exists"
+            exit 1
+          fi
+
+          echo "version ${version} (Cargo.toml ${cargo_version})"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "cargo_version=${cargo_version}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # The OSes ticked in Run workflow; see the version job.
+      matrix: ${{ fromJSON(needs.version.outputs.matrix) }}
+    env:
+      TARGET_PATH: app/main
+      # The repo is a Cargo workspace, so build output lands in the root
+      # target/, not app/main/src-tauri/target/.
+      BUNDLE_DIR: target/release/bundle
+      BUNDLE_NAME: main
+      VERSION: ${{ needs.version.outputs.version }}
+      CARGO_VERSION: ${{ needs.version.outputs.cargo_version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: app/main/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: app/main/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12
+      # No rust-cache. The version stamp rebuilds our crates anyway, and a
+      # release's cache was always evicted before the next release (the repo
+      # sits at GitHub's 10 GB cache limit), so saving one cost time and pushed
+      # out the caches Build and Check do reuse.
+
+      # protoc for prost-build. A composite action (no Node runtime):
+      # arduino/setup-protoc is still on the deprecated Node 20.
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: protoc
+
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+
+      # Only in this checkout; the version is never committed. The app and the
+      # installers take it from Cargo.toml.
+      - name: Stamp the version
+        shell: bash
+        run: node scripts/bump.mjs "$CARGO_VERSION"
+
+      - name: Build Vite + Tauri
+        # bash everywhere, including Windows (Git Bash), where the default
+        # shell would be PowerShell.
+        shell: bash
+        env:
+          # Empty where the matrix sets no `bundles`: Tauri then builds every
+          # format for that OS.
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          rm -rf "${BUNDLE_DIR}"
+          (cd "${TARGET_PATH}" && pnpm install --frozen-lockfile && pnpm build ${BUNDLES:+--bundles "$BUNDLES"})
+          ./rename_build.sh "${BUNDLE_DIR}" "${BUNDLE_NAME}"
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: rquickshare-${{ env.VERSION }}-${{ matrix.os }}
+          path: ${{ env.BUNDLE_DIR }}/*/r-quick-share-${{ env.BUNDLE_NAME }}*
+          if-no-files-found: error
+
+  # Runs only once every ticked OS has built, so a release never goes out
+  # missing an installer it was meant to have.
+  publish:
+    needs: [version, build]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      # Creating the tag and the release, and uploading to it.
+      contents: write
+      # The attestation is signed with a certificate GitHub issues to this run
+      # (through its OIDC token), so there is no signing key to keep.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: installers
+          pattern: rquickshare-${{ needs.version.outputs.version }}-*
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        run: |
+          shopt -s nullglob globstar
+          files=( installers/**/r-quick-share-* )
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::no installers were downloaded"
+            exit 1
+          fi
+          # Bare file names, as the release page lists them, so
+          # `sha256sum -c` works in whatever folder they were downloaded to.
+          for file in "${files[@]}"; do
+            (cd "$(dirname "$file")" && sha256sum "$(basename "$file")")
+          done > SHA256SUMS
+          cat SHA256SUMS
+
+      # Records that this workflow built each installer from this commit.
+      # Anyone can check a download with
+      #   gh attestation verify <file> --repo asulwer/rquickshare
+      # It proves where a file came from; it doesn't stop the Windows or macOS
+      # warnings, which only OS code signing does. Taking the subjects from
+      # SHA256SUMS attests exactly the digests the release publishes.
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: SHA256SUMS
+
+      # The built-in GITHUB_TOKEN: GitHub creates it per run, so there's
+      # nothing to renew. gh is preinstalled on GitHub-hosted runners.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          shopt -s nullglob globstar
+          files=( installers/**/r-quick-share-* SHA256SUMS )
+          printf 'attaching %s\n' "${files[@]}"
+          # Tags the exact commit that was built. The notes list the pull
+          # requests merged since the previous release.
+          gh release create "$TAG" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --generate-notes

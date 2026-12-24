@@ -1,0 +1,307 @@
+@import 'tailwindcss';
+
+/* Tailwind 4 changed a few preflight defaults; these keep the v3 look. */
+@layer base {
+	/* v4 borders default to currentColor; v3 used gray-200. */
+	*,
+	::after,
+	::before,
+	::backdrop,
+	::file-selector-button {
+		border-color: var(--color-gray-200, currentColor);
+	}
+
+	/* v4 gives buttons the default cursor; v3 used a pointer. */
+	button:not(:disabled),
+	[role='button']:not(:disabled) {
+		cursor: pointer;
+	}
+}
+
+@utility no-scrollbar {
+	/* Chrome, Safari and Opera */
+	&::-webkit-scrollbar {
+		display: none;
+	}
+	/* IE and Edge */
+	-ms-overflow-style: none;
+	/* Firefox */
+	scrollbar-width: none;
+}
+
+html,
+body,
+#app {
+    font-family: 'Montserrat', sans-serif;
+	outline: 1px solid transparent;
+	-webkit-backface-visibility: hidden;
+	transform: translateZ(0);
+	will-change: transform;
+	-webkit-perspective: 1000;
+}
+
+.status-indicator {
+    position: relative;
+    display: inline-block;
+    width: 48px;
+    height: 48px;
+    /* It's a flex item in a column that can overflow. Without this it shrinks
+       below its own height, and the circles - absolutely positioned at a fixed
+       top, then scaled 3x by the pulse - escape the box and animate over
+       whatever is underneath (the QR card). */
+    flex-shrink: 0
+}
+
+.status-indicator .circle {
+    position: absolute;
+    top: 18px;
+    left: 18px;
+    width: 12px;
+    height: 12px;
+    border-radius: 100px
+}
+
+.status-indicator--xl {
+    width: 72px;
+    height: 72px
+}
+
+.status-indicator--xl .circle {
+    position: absolute;
+    top: 27px;
+    left: 27px;
+    width: 18px;
+    height: 18px;
+    border-radius: 100px
+}
+
+.status-indicator .circle.circle--animated {
+    animation-iteration-count: infinite;
+    animation-delay: 1s;
+    animation-fill-mode: backwards;
+    animation-duration: 4s;
+    animation-timing-function: linear
+}
+
+.status-indicator .circle-main {
+    z-index: 3;
+    background: #000
+}
+
+.status-indicator .circle-main.circle--animated {
+    animation-name: pulsate-main-infinite
+}
+
+.status-indicator .circle-secondary {
+    z-index: 2;
+    background: rgba(0, 0, 0, .1)
+}
+
+.status-indicator .circle-secondary.circle--animated {
+    animation-name: pulsate-secondary-infinite
+}
+
+.status-indicator .circle-tertiary {
+    z-index: 1;
+    background: rgba(0, 0, 0, .6);
+    opacity: 1
+}
+
+.status-indicator .circle-tertiary.circle--animated {
+    animation-name: pulsate-tertiary
+}
+
+.status-indicator--infinite .circle.circle--animated {
+    animation-iteration-count: infinite
+}
+
+.status-indicator--success .circle-main {
+	@apply bg-black
+}
+
+.status-indicator--success .circle-secondary {
+	@apply bg-black/10
+}
+
+.status-indicator--success .circle-tertiary {
+	@apply bg-black/40
+}
+
+@keyframes pulsate-tertiary {
+    45% {
+        transform: scale(1, 1)
+    }
+    80% {
+        transform: scale(3, 3);
+        opacity: 0
+    }
+    100% {
+        transform: scale(3, 3);
+        opacity: 0
+    }
+}
+
+@keyframes pulsate-main-infinite {
+    20% {
+        transform: scale(1, 1)
+    }
+    45% {
+        transform: scale(1.2, 1.2)
+    }
+    55% {
+        transform: scale(1.2, 1.2)
+    }
+    80% {
+        transform: scale(1, 1)
+    }
+}
+
+@keyframes pulsate-secondary-infinite {
+    10% {
+        transform: scale(1, 1)
+    }
+    25% {
+        transform: scale(1, 1)
+    }
+    50% {
+        transform: scale(3, 3)
+    }
+    75% {
+        transform: scale(3, 3)
+    }
+    100% {
+        transform: scale(1, 1)
+    }
+}
+
+/* The press feedback lives here rather than at every call site: a click that
+   moves nothing reads as a click that didn't land. */
+.btn {
+	@apply h-12 min-h-12 cursor-pointer select-none rounded-xl font-medium px-4 inline-flex justify-center items-center gap-2
+		transition duration-150 ease-in-out hover:bg-gray-500/10
+		active:scale-95 active:bg-gray-500/20
+}
+
+/* For clickable surfaces too big to shrink by 5% without looking like a glitch -
+   device rows, settings rows. Deliberately no colour of its own: these sit on
+   backgrounds of their own and set their own hover tint. */
+.pressable {
+	@apply cursor-pointer select-none transition duration-150 ease-in-out active:scale-[0.99]
+}
+
+.settings-section {
+	@apply mt-4 mb-1 px-3 text-xs font-medium uppercase tracking-wide opacity-60
+}
+
+.settings-row {
+	@apply flex flex-row justify-between items-center gap-3 rounded-xl p-3
+		hover:bg-gray-500/10
+}
+
+.settings-field {
+	@apply rounded-xl bg-white dark:bg-neutral-700 border border-gray-500/30 px-2 py-1 text-sm
+		focus:outline-hidden focus-visible:ring-2 focus-visible:ring-green-500
+}
+
+/* WebKitGTK draws a native <select> with the GTK theme (bigger, its own
+   border and arrow), so drop that and draw the chevron here instead. The grey
+   reads on both the light and dark field. */
+select.settings-field {
+	@apply appearance-none pr-8;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='%23a3a3a3'%3E%3Cpath d='M5.5 7.5 10 12l4.5-4.5z'/%3E%3C/svg%3E");
+	background-repeat: no-repeat;
+	background-position: right 0.5rem center;
+	background-size: 1.25rem;
+}
+
+/* On/off switch drawn on a plain checkbox, so it keeps native keyboard and
+   label behaviour. The knob is a background layer rather than a ::before,
+   which not every webview renders on an <input>. */
+.switch {
+	@apply shrink-0 h-5 w-9 rounded-full cursor-pointer bg-neutral-300 dark:bg-neutral-600
+		transition-all duration-150 ease-in-out
+		focus:outline-hidden focus-visible:ring-2 focus-visible:ring-green-500 focus-visible:ring-offset-2
+		dark:focus-visible:ring-offset-neutral-800;
+	appearance: none;
+	background-image: radial-gradient(circle, #fff 0 0.5rem, transparent calc(0.5rem + 1px));
+	background-size: 1.25rem 1.25rem;
+	background-repeat: no-repeat;
+	background-position: left center;
+}
+
+.switch:checked {
+	@apply bg-green-600;
+	background-position: right center;
+}
+
+.circular-progress {
+	--size: 250px;
+	--half-size: calc(var(--size) / 2);
+	--stroke-width: 12px;
+	--radius: calc((var(--size) - var(--stroke-width)) / 2);
+	--circumference: calc(var(--radius) * pi * 2);
+	--dash: calc((var(--progress) * var(--circumference)) / 100);
+}
+
+.circular-progress circle {
+	cx: var(--half-size);
+	cy: var(--half-size);
+	r: var(--radius);
+	stroke-width: var(--stroke-width);
+	fill: none;
+	stroke-linecap: round;
+}
+
+.circular-progress circle.bg {
+  	stroke: #ddd;
+}
+
+.circular-progress circle.fg {
+	transform: rotate(-90deg);
+	transform-origin: var(--half-size) var(--half-size);
+	stroke-dasharray: var(--dash) calc(var(--circumference) - var(--dash));
+	transition: stroke-dasharray 0.3s linear 0s;
+
+	@apply stroke-black
+}
+
+.error circle.bg, .error circle.fg {
+    @apply stroke-red-400!
+}
+
+/* Automatic dark theme: follows the OS via prefers-color-scheme (no toggle). */
+/* Lets the engine draw native widgets - select popups, scrollbars, checkboxes -
+   in the OS theme rather than always light. */
+html {
+    color-scheme: light dark;
+}
+
+html,
+body,
+#app {
+    background-color: #f0fdf4;
+    color: #111827;
+}
+
+@media (prefers-color-scheme: dark) {
+    html,
+    body,
+    #app {
+        background-color: #171717;
+        color: #e5e7eb;
+    }
+
+    /* Status indicator pulse circles are black by default; flip to light. */
+    .status-indicator .circle-main { background: #e5e7eb; }
+    .status-indicator .circle-secondary { background: rgba(229, 231, 235, 0.1); }
+    .status-indicator .circle-tertiary { background: rgba(229, 231, 235, 0.6); }
+    .status-indicator--success .circle-main { background: #e5e7eb; }
+    .status-indicator--success .circle-secondary { background: rgba(229, 231, 235, 0.1); }
+    .status-indicator--success .circle-tertiary { background: rgba(229, 231, 235, 0.4); }
+
+    /* Circular progress ring. The track has to stand apart from both the
+       neutral-700 card and the neutral-800 icon disc it surrounds, or the
+       unfilled part of the ring disappears. */
+    .circular-progress circle.bg { stroke: #737373; }
+    .circular-progress circle.fg { stroke: #e5e7eb; }
+}
