@@ -136,8 +136,9 @@ pub struct RQS {
     // Tells the mDNS server that `device_name()` changed so it can re-announce
     // under the new name. Only a tick: the name itself lives in
     // CUSTOM_DEVICE_NAME, which stays the single source of truth.
-    device_name_sender: watch::Sender<()>,
-    device_name_receiver: watch::Receiver<()>,
+    // Carries the endpoint ID to announce the current name under.
+    device_name_sender: watch::Sender<[u8; 4]>,
+    device_name_receiver: watch::Receiver<[u8; 4]>,
 
     // Tells the mDNS server to re-announce the current service record without
     // any change to it. Fired when the window is (re)opened so a peer that
@@ -161,6 +162,11 @@ impl Default for RQS {
     }
 }
 
+fn new_endpoint_id() -> [u8; 4] {
+    let mut rng = rand::rng();
+    std::array::from_fn(|_| rng.sample(Alphanumeric))
+}
+
 impl RQS {
     pub fn new(
         visibility: Visibility,
@@ -172,7 +178,7 @@ impl RQS {
 
         let (message_sender, _) = broadcast::channel(50);
         let (ble_sender, _) = broadcast::channel(5);
-        let (device_name_sender, device_name_receiver) = watch::channel(());
+        let (device_name_sender, device_name_receiver) = watch::channel(new_endpoint_id());
         let (reannounce_sender, reannounce_receiver) = watch::channel(());
         let (nearby_alerts_sender, _) = watch::channel(true);
 
@@ -208,7 +214,7 @@ impl RQS {
         self.tracker = Some(tracker.clone());
         self.ctoken = Some(ctoken.clone());
 
-        let endpoint_id: Vec<u8> = rand::rng().sample_iter(Alphanumeric).take(4).collect();
+        let endpoint_id = *self.device_name_receiver.borrow();
         // Bind dual-stack so peers can reach us over IPv4 or IPv6. If the
         // platform won't hand us a dual-stack socket, fall back to IPv4-only
         // rather than failing to start.
@@ -227,7 +233,7 @@ impl RQS {
         let send_channel = mpsc::channel(10);
         // Start TcpServer in own "task"
         let mut server = TcpServer::new(
-            endpoint_id[..4].try_into()?,
+            endpoint_id,
             tcp_listener,
             self.message_sender.clone(),
             send_channel.1,
@@ -261,7 +267,7 @@ impl RQS {
 
         // Start MDnsServer in own "task"
         let mut mdns = MDnsServer::new(
-            endpoint_id[..4].try_into()?,
+            endpoint_id,
             binded_addr.port(),
             self.ble_sender.subscribe(),
             self.visibility_sender.clone(),
@@ -294,9 +300,13 @@ impl RQS {
         ))]
         {
             let ble_recv = crate::hdl::BleReceiverAdvertiser::new(
-                endpoint_id[..4].try_into()?,
+                #[cfg(target_os = "windows")]
+                endpoint_id,
                 crate::utils::DeviceType::Laptop as u8,
+                #[cfg(target_os = "windows")]
                 crate::utils::device_name(),
+                #[cfg(target_os = "linux")]
+                self.device_name_receiver.clone(),
                 self.message_sender.clone(),
                 // Both pause advertising while hidden; Windows only once no
                 // phone is connected, since `StopAdvertising` drops connected
@@ -391,11 +401,20 @@ impl RQS {
             // suppressed from the BLE list by a stale entry.
             crate::hdl::clear_lan_peers();
             let ctk_bled = ctk.clone();
+            #[cfg(target_os = "linux")]
+            let reannounce = self.reannounce_sender.clone();
             let ble_sender = sender.clone();
             tracker.spawn(async move {
                 match crate::hdl::BleDiscovery::new(ble_sender).await {
                     Ok(d) => {
-                        if let Err(e) = d.run(ctk_bled).await {
+                        if let Err(e) = d
+                            .run(
+                                ctk_bled,
+                                #[cfg(target_os = "linux")]
+                                reannounce,
+                            )
+                            .await
+                        {
                             error!("BleDiscovery: stopped with an error: {e}");
                         }
                     }
@@ -468,11 +487,22 @@ impl RQS {
                 Ok(guard) => guard,
                 Err(e) => e.into_inner(),
             };
+            // Saving the same name must not make peers lose and find us again.
+            if *guard == name {
+                return;
+            }
             *guard = name;
         }
 
-        // Wakes the mDNS server even if no one else is listening.
-        let _ = self.device_name_sender.send(());
+        // Peers remember the name they first read for an endpoint ID, so a new
+        // name needs a new ID to be shown without restarting their search.
+        // The Windows BLE advertiser cannot change its ID while it runs, and
+        // the network and Bluetooth records have to agree on one.
+        #[cfg(not(target_os = "windows"))]
+        let endpoint_id = new_endpoint_id();
+        #[cfg(target_os = "windows")]
+        let endpoint_id = *self.device_name_receiver.borrow();
+        self.device_name_sender.send_replace(endpoint_id);
     }
 
     /// Force a fresh mDNS announcement of the current service record.
