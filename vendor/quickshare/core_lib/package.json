@@ -1,0 +1,14 @@
+{
+	"name": "@martichou/core_lib",
+	"version": "1.0.9",
+	"private": true,
+	"description": "TypeScript types generated from rqs_lib by ts-rs (bindings/), linked into the app",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/asulwer/rquickshare.git"
+	},
+	"author": "Martin ANDRE",
+	"contributors": [
+		"asulwer"
+	]
+}
