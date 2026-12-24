@@ -1,0 +1,131 @@
+# Proves the app still bundles. Correctness lives in check.yml, so nothing here
+# gates on tests and nothing gates on anything else.
+#
+# Linux and Windows build every time. macOS builds only when asked for: GitHub
+# often has no Apple Silicon runner to give, and a job left waiting for one holds
+# the whole run open until it is cancelled. Ask for it with the "macos" label on
+# a pull request, or with the macOS box under Actions > Build > Run workflow.
+name: Build
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    # `labeled` so that adding the macos label builds macOS at once.
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also build the macOS bundle.
+        type: boolean
+        default: false
+
+concurrency:
+  # Any other label added to a pull request starts a run that does nothing (see
+  # `plan`). It gets a group of its own, so it does not cancel the real build.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    github.event.action == 'labeled' && github.event.label.name != 'macos'
+    && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    # A label other than macos changes nothing about the build.
+    if: github.event.action != 'labeled' || github.event.label.name == 'macos'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - id: matrix
+        name: Pick the OSes to build
+        env:
+          MACOS: >-
+            ${{ inputs.macos == true
+            || contains(github.event.pull_request.labels.*.name, 'macos') }}
+        run: |
+          # Only the .deb. This workflow proves the app still packages; one
+          # Linux format shows that as well as three. The AppImage step bundles
+          # all of WebKitGTK and GTK around an unstripped debug binary and
+          # compresses it - most of the Linux job's time. release.yml builds
+          # .deb and .rpm for releases.
+          entries=('{"os":"ubuntu-24.04","bundles":"deb"}')
+          # Only the -setup.exe, the one installer release.yml ships.
+          entries+=('{"os":"windows-latest","bundles":"nsis"}')
+          if [ "$MACOS" = "true" ]; then
+            # Apple Silicon. macos-13 (the Intel image) was retired: its jobs
+            # sat queued for 24h and were cancelled, never running. No
+            # `bundles`, so Tauri builds every macOS format.
+            entries+=('{"os":"macos-latest"}')
+          fi
+          matrix="{\"include\":[$(IFS=,; echo "${entries[*]}")]}"
+          echo "matrix ${matrix}"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  build_tauri:
+    needs: plan
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      # The OSes `plan` picked.
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      TARGET_PATH: app/main
+      # The repo is a Cargo workspace, so build output lands in the root
+      # target/, not app/main/src-tauri/target/.
+      BUNDLE_DIR: target/debug/bundle
+      BUNDLE_NAME: main
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: app/main/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: app/main/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # protoc for prost-build. A composite action (no Node runtime):
+      # arduino/setup-protoc is still on the deprecated Node 20.
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: protoc
+
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+
+      - name: GLIBC version
+        if: runner.os == 'Linux'
+        run: ldd --version | head -n1
+
+      - name: Build Vite + Tauri
+        # bash everywhere, including Windows (Git Bash), where the default
+        # shell would be PowerShell.
+        shell: bash
+        env:
+          # Empty where the matrix sets no `bundles`: Tauri then builds every
+          # format for that OS.
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          rm -rf "${BUNDLE_DIR}"
+          (cd "${TARGET_PATH}" && pnpm install --frozen-lockfile && pnpm build:debug ${BUNDLES:+--bundles "$BUNDLES"})
+          # Third argument marks the bundle as a debug build in its filename;
+          # without it debug and release artifacts are named identically.
+          ./rename_build.sh "${BUNDLE_DIR}" "${BUNDLE_NAME}" debug
+
+      - name: Upload result
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifact-debug-rquickshare-${{ matrix.os }}
+          # Debug bundles are large and only useful while the PR is open.
+          retention-days: 7
+          path: ${{ env.BUNDLE_DIR }}/*/r-quick-share-${{ env.BUNDLE_NAME }}*
+          # Fail rather than warn: an empty upload means the bundle path is
+          # wrong, which is exactly how this used to pass while uploading nothing.
+          if-no-files-found: error

@@ -1,0 +1,59 @@
+[package]
+name = "rquickshare"
+version.workspace = true
+default-run = "rquickshare"
+edition = "2021"
+authors = ["martichou", "asulwer"]
+repository = "https://github.com/asulwer/rquickshare"
+license.workspace = true
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[build-dependencies]
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+anyhow = "1.0.104"
+fern = { version = "0.7", features = ["colored"] }
+hostname = "0.4.2"
+log = "0.4.35"
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+rqs_lib = { path = "../../../core_lib", features = ["experimental"] }
+serde = { version = "1.0.229", features = ["derive"] }
+# No "devtools": debug builds always have the inspector, and release builds
+# shouldn't ship it.
+tauri = { version = "2.12", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2.7"
+tauri-plugin-notification = "2.8"
+tauri-plugin-single-instance = "2.5"
+tauri-plugin-store = "2.5"
+tauri-plugin-dialog = "2.8"
+time = { version = "0.3.55", features = ["formatting"] }
+tokio = { version = "1.54", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "io-util"] }
+tauri-plugin-opener = "2.7"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# Linux reads and writes the clipboard through GTK instead (cmds/clipboard.rs).
+tauri-plugin-clipboard-manager = "2.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Linux notifications with Accept/Reject buttons; elsewhere the Tauri
+# notification plugin is used. At least 4.19.1: older versions lose the
+# ActionInvoked signal that GNOME sends right after ActivationToken, so
+# clicks on the buttons were often ignored (#127).
+notify-rust = "4.19.1"
+# Reads the clipboard (cmds/clipboard.rs). The same 0.18 that Tauri already
+# links, so Cargo.lock keeps a single gtk.
+gtk = "0.18"
+# Start at login inside a Flatpak, through the Background portal (#119).
+# async-io, not the default tokio, so zbus keeps the runtime the rest of the
+# tree already uses.
+ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "background"] }
+
+[features]
+# by default Tauri runs in production mode
+# when `tauri dev` runs it is executed with `cargo run --no-default-features` if `devPath` is an URL
+default = ["custom-protocol"]
+# this feature is used used for production builds where `devPath` points to the filesystem
+# DO NOT remove this
+custom-protocol = ["tauri/custom-protocol"]

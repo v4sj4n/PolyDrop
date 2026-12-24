@@ -1,0 +1,9 @@
+target/
+*.snap
+gen
+node_modules
+# Claude Code: share the project settings and hooks, keep personal files
+# (settings.local.json, worktrees, ...) out.
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
