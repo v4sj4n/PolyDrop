@@ -1,0 +1,21 @@
+[package]
+name = "phone-test"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Runs the unmodified Quick Share engine against a real phone, for milestone 1"
+
+# Not part of the PolyDrop workspace: this is a throwaway test program.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+qrcode = { version = "0.14", default-features = false }
+# The commit pinned in docs/designs/project-polydrop.md, with no changes.
+rqs_lib = { git = "https://github.com/asulwer/rquickshare.git", rev = "942de161ff420d9f38944fecf559dcb381ee59fe" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
