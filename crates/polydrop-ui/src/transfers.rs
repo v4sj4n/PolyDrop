@@ -1,16 +1,17 @@
 //! Requests, running transfers and their results.
 
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div,
+    AnyElement, Context, Div, IntoElement, ParentElement, SharedString, Styled, div,
     prelude::FluentBuilder,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::progress::Progress;
-use gpui_component::{ActiveTheme, Sizable, StyledExt, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Icon, StyledExt, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 use polydrop_dbus::{Transfer, TransferState};
 
 use crate::client::Action;
-use crate::window::{Window, card, heading};
+use crate::window::{Window, card, clipped, heading};
 
 fn size(bytes: u64) -> String {
     let bytes = bytes as f64;
@@ -26,15 +27,11 @@ fn size(bytes: u64) -> String {
 /// One line that says what is going on and what to do about it.
 fn status(t: &Transfer, speed: Option<u64>) -> String {
     let device = &t.device;
-    let compare = |t: &Transfer| match &t.code {
-        Some(code) => format!(" Check that both show the code {code}."),
-        None => String::new(),
-    };
     match (t.state(), t.is_incoming()) {
         (TransferState::Waiting, true) => {
-            format!("{device} wants to send {}.{}", size(t.size), compare(t))
+            format!("{device} wants to send {}.", size(t.size))
         }
-        (TransferState::Waiting, false) => format!("Accept it on {device}.{}", compare(t)),
+        (TransferState::Waiting, false) => format!("Accept on {device}."),
         (TransferState::Transferring, _) => {
             let mut line = format!("{} of {}", size(t.done), size(t.size));
             if let Some(speed) = speed.filter(|s| *s > 0) {
@@ -48,6 +45,7 @@ fn status(t: &Transfer, speed: Option<u64>) -> String {
             match state {
                 TransferState::Declined => "Declined.",
                 TransferState::Cancelled => "Cancelled.",
+                TransferState::Expired => "Request expired.",
                 _ => "It did not work. Try again.",
             }
             .into()
@@ -55,43 +53,89 @@ fn status(t: &Transfer, speed: Option<u64>) -> String {
     }
 }
 
+fn comparison_code(t: &Transfer) -> Option<&str> {
+    if t.state() == TransferState::Waiting {
+        t.code.as_deref()
+    } else {
+        None
+    }
+}
+
 impl Window {
-    pub fn render_transfers(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Newest first.
-        let rows: Vec<_> = self
-            .state
-            .transfers
-            .iter()
-            .rev()
-            .map(|t| self.render_transfer(t, cx))
-            .collect();
-        v_flex().gap_2().when(!rows.is_empty(), |this| {
-            this.child(heading("Transfers")).children(rows)
-        })
+    /// Keep requests and progress above discovery, with history below it.
+    pub fn render_transfers(&self, cx: &mut Context<Self>) -> (Option<Div>, Option<Div>) {
+        let mut active = None;
+        let mut history = None;
+        for transfer in self.state.transfers.iter().rev() {
+            let (section, title) = if transfer.state().is_over() {
+                (&mut history, "Recent transfers")
+            } else {
+                (&mut active, "Active transfers")
+            };
+            let rows = section.get_or_insert_with(|| v_flex().gap_2().child(heading(title)));
+            rows.extend([self.render_transfer(transfer, cx)]);
+        }
+        (active, history)
     }
 
     fn render_transfer(&self, t: &Transfer, cx: &mut Context<Self>) -> AnyElement {
         let state = t.state();
         let button = |name: &str, label: &'static str| {
-            Button::new(SharedString::from(format!("{name}-{}", t.id)))
-                .small()
-                .label(label)
+            Button::new(SharedString::from(format!("{name}-{}", t.id))).label(label)
         };
         let (accept, reject, cancel) = (t.id.clone(), t.id.clone(), t.id.clone());
         let asks = state == TransferState::Waiting && t.is_incoming();
         let percent = (t.done as f64 / t.size.max(1) as f64 * 100.) as f32;
 
+        let theme = cx.theme();
+        let (icon, color) = match state {
+            TransferState::Failed => (IconName::CircleAlert, theme.danger),
+            TransferState::Completed => (IconName::CircleCheck, theme.accent_foreground),
+            TransferState::Cancelled | TransferState::Declined | TransferState::Expired => {
+                (IconName::CircleX, theme.muted_foreground)
+            }
+            _ if t.is_incoming() => (IconName::ArrowDownLeft, theme.accent_foreground),
+            _ => (IconName::ArrowUpRight, theme.accent_foreground),
+        };
+
         card(cx)
             .child(
                 v_flex()
                     .gap_2()
-                    .child(div().font_semibold().truncate().child(t.title()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Icon::new(icon).text_color(color))
+                            .child(div().flex_1().min_w_0().font_semibold().child(clipped(
+                                SharedString::from(format!("title-{}", t.id)),
+                                t.title(),
+                            ))),
+                    )
                     .child(
                         div()
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(status(t, self.speeds.get(&t.id).copied())),
                     )
+                    .when_some(comparison_code(t), |this, code| {
+                        this.child(
+                            h_flex()
+                                .gap_3()
+                                .rounded_lg()
+                                .px_3()
+                                .py_2()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_foreground)
+                                .child(div().text_xl().font_semibold().child(code.to_owned()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .child("Check that both devices show this code."),
+                                ),
+                        )
+                    })
                     .when(state == TransferState::Transferring, |this| {
                         this.child(
                             Progress::new(SharedString::from(format!("progress-{}", t.id)))
@@ -149,10 +193,13 @@ mod tests {
             code: Some("1234".into()),
             ..Default::default()
         };
-        assert_eq!(
-            status(&t, None),
-            "Galaxy wants to send 1.0 MB. Check that both show the code 1234."
-        );
+        assert_eq!(status(&t, None), "Galaxy wants to send 1.0 MB.");
+        assert_eq!(comparison_code(&t), Some("1234"));
+        let mut outgoing = t;
+        outgoing.direction = "outgoing".into();
+        assert_eq!(comparison_code(&outgoing), Some("1234"));
+        outgoing.state = "transferring".into();
+        assert_eq!(comparison_code(&outgoing), None);
     }
 
     #[test]

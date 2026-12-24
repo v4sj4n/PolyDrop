@@ -12,11 +12,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{ActiveTheme, Disableable, Sizable, StyledExt, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 use polydrop_dbus::Device;
 
 use crate::client::Action;
-use crate::window::Window;
+use crate::window::{Window, clipped};
 
 #[derive(Debug, PartialEq)]
 struct Entry {
@@ -107,14 +108,26 @@ impl Window {
         let count = browser.chosen.len();
         let (confirm, ready) = match (&browser.purpose, count) {
             (Purpose::DownloadFolder, _) => ("Save files here".into(), browser.problem.is_none()),
-            (Purpose::SendTo(_), 0) => ("Choose files to send".into(), false),
+            (Purpose::SendTo(_), 0) => ("Send files".into(), false),
             (Purpose::SendTo(_), 1) => ("Send 1 file".into(), true),
             (Purpose::SendTo(_), n) => (format!("Send {n} files"), true),
         };
 
+        let title = match &browser.purpose {
+            Purpose::SendTo(device) => format!("Send to {}", device.name),
+            Purpose::DownloadFolder => "Choose download folder".into(),
+        };
         v_flex()
             .flex_1()
             .min_h_0()
+            .child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .text_xl()
+                    .font_semibold()
+                    .child(clipped("picker-title", title)),
+            )
             .child(
                 h_flex()
                     .p_3()
@@ -124,6 +137,7 @@ impl Window {
                     .child(
                         Button::new("up")
                             .small()
+                            .icon(IconName::ArrowUp)
                             .label("Up")
                             .disabled(parent.is_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -137,14 +151,22 @@ impl Window {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .text_sm()
                             .text_color(muted)
-                            .child(browser.folder.display().to_string()),
+                            .child(clipped(
+                                "current-folder",
+                                browser.folder.display().to_string(),
+                            )),
                     ),
             )
             .when_some(browser.problem.clone(), |this, problem| {
-                this.child(div().p_3().text_sm().child(problem))
+                this.child(
+                    div()
+                        .p_3()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(problem),
+                )
             })
             .when(
                 browser.entries.is_empty() && browser.problem.is_none(),
@@ -214,28 +236,38 @@ impl Window {
         let chosen = browser.chosen.contains(&entry.path);
         let row = h_flex()
             .id(index)
-            .h(px(34.))
+            .h(px(40.))
             .px_3()
             .gap_2()
             .w_full()
             .cursor_pointer()
-            .hover(|s| s.bg(theme.list_hover))
+            .text_sm()
+            .when(!chosen, |row| row.hover(|s| s.bg(theme.list_hover)))
             .when(chosen, |s| s.bg(theme.list_active))
+            .child(
+                Icon::new(if entry.is_folder {
+                    IconName::Folder
+                } else {
+                    IconName::File
+                })
+                .text_color(if entry.is_folder || chosen {
+                    theme.accent_foreground
+                } else {
+                    theme.muted_foreground
+                }),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .when(entry.is_folder, |s| s.font_medium())
-                    .child(entry.name.clone()),
+                    .child(clipped("entry-name", entry.name.clone())),
             )
-            .child(div().text_sm().text_color(theme.muted_foreground).child(
-                match (entry.is_folder, chosen) {
-                    (true, _) => "Folder",
-                    (_, true) => "Chosen",
-                    _ => "",
-                },
-            ))
+            .when(entry.is_folder, |row| {
+                row.child(Icon::new(IconName::ChevronRight).text_color(theme.muted_foreground))
+            })
+            .when(chosen, |row| {
+                row.child(Icon::new(IconName::Check).text_color(theme.accent_foreground))
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(b) = &mut this.browser {
                     b.click(index);
