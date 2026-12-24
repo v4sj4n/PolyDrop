@@ -2,12 +2,13 @@
 //! it looks the same on every desktop and window manager.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, Context, Decorations, Div, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    App, Context, Decorations, Div, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{
@@ -25,6 +26,8 @@ pub struct Window {
     pub speeds: HashMap<String, u64>,
     /// Open while the user chooses files.
     pub browser: Option<Browser>,
+    /// Files dropped outside a device card, waiting for a recipient.
+    pub dropped_files: Vec<PathBuf>,
     /// Open while the settings page is shown.
     pub settings: Option<Settings>,
     /// Why the service cannot be reached, which hides everything else.
@@ -53,7 +56,7 @@ impl Window {
             loop {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 let ticked = this.update(cx, |this, cx| {
-                    if this.state.visible_until > 0 {
+                    if this.state.visible_until > 0 || this.state.airdrop_until > 0 {
                         cx.notify();
                     }
                 });
@@ -67,6 +70,7 @@ impl Window {
             state: Snapshot::default(),
             speeds: HashMap::new(),
             browser: None,
+            dropped_files: Vec::new(),
             settings: None,
             offline: Some("Connecting to the PolyDrop service.".into()),
             problem: None,
@@ -91,6 +95,7 @@ impl Window {
             Update::Offline(reason) => {
                 self.offline = Some(reason);
                 self.browser = None;
+                self.dropped_files.clear();
             }
             Update::Refused(reason) => self.problem = Some(reason),
         }
@@ -112,6 +117,7 @@ impl Window {
                 .child(div().flex_1().min_w_0().text_sm().child(problem.to_owned()))
                 .child(
                     Button::new("dismiss")
+                        .cursor_pointer()
                         .small()
                         .ghost()
                         .label("Dismiss")
@@ -187,28 +193,58 @@ impl Render for Window {
             .when_some(self.problem.clone(), |this, problem| {
                 this.child(self.render_problem(&problem, cx))
             });
-        if let Some(settings) = &self.settings {
-            return page.child(scrolling(content.child(self.render_settings(settings, cx))));
+        if let Some(settings) = &mut self.settings {
+            settings.sync_name(&self.state.device_name, window, cx);
         }
+        if let Some(settings) = &self.settings {
+            return page.child(scrolling(
+                "settings-page",
+                content.child(self.render_settings(settings, cx)),
+            ));
+        }
+        // GPUI delivers a drop to the innermost target first. A device card
+        // consumes its own drop, leaving only unaddressed files for the page.
+        let page = page
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
+                if !files.paths().is_empty() {
+                    this.problem = None;
+                    this.dropped_files = files.paths().to_vec();
+                    cx.notify();
+                }
+            }));
         let (active, history) = self.render_transfers(cx);
+        if !self.dropped_files.is_empty() {
+            return page.child(scrolling(
+                "recipient",
+                content
+                    .child(self.render_dropped_files(cx))
+                    .child(self.render_devices(cx))
+                    .children(active),
+            ));
+        }
         let size = window.viewport_size();
-        let visibility = self.render_visibility(size.width >= px(420.), cx);
+        let visibility = self
+            .state
+            .quick_share_enabled
+            .then(|| self.render_visibility(size.width >= px(420.), cx));
         // In a short window, keep the incoming code and decision buttons in view.
         let content = if size.height < px(540.) {
-            content.children(active).child(visibility)
+            content.children(active).children(visibility)
         } else {
-            content.child(visibility).children(active)
+            content.children(visibility).children(active)
         };
         page.child(scrolling(
+            "content",
             content.child(self.render_devices(cx)).children(history),
         ))
         .child(self.render_footer(cx))
     }
 }
 
-fn scrolling(content: Div) -> impl IntoElement {
+fn scrolling(id: &'static str, content: Div) -> impl IntoElement {
     div()
-        .id("content")
+        .id(id)
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()

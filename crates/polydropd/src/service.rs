@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use polydrop_dbus::{AIRDROP, Error, HistoryEntry, QUICK_SHARE, TransferState};
+use polydrop_dbus::{
+    AIRDROP, Device, Error, HistoryEntry, QUICK_SHARE, TransferState, protocol_name,
+};
 use tokio::sync::{mpsc, oneshot};
-use tracing::info;
+use tracing::{debug, info};
 
+use crate::airdrop::{self, AirDrop, Decision, Update};
 use crate::bus::Signals;
 use crate::config::ConfigFile;
 use crate::history::History;
@@ -48,6 +51,8 @@ pub enum Command {
     SetDeviceName(String, Reply<()>),
     SetDownloadDir(String, Reply<()>),
     SetHistoryEnabled(bool, Reply<()>),
+    SetQuickShareEnabled(bool, Reply<()>),
+    SetAirdropEnabled(bool, Reply<()>),
 }
 
 /// The state, which D-Bus reads for its properties. Only the service changes it.
@@ -76,27 +81,21 @@ pub struct Service {
     history: History,
     quick_share: QuickShare,
     signals: Signals,
+    airdrop: AirDrop,
+    /// Clients that want Quick Share devices, also while Quick Share is off.
     searching: HashSet<String>,
+    /// Whether the Quick Share engine is searching.
+    discovering: bool,
     meters: HashMap<String, Meter>,
+    /// What the debug log said last, so it reports changes only.
+    logged_devices: Vec<Device>,
+    logged_transfers: HashMap<String, String>,
 }
 
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-/// Phase 1 has Quick Share only.
-fn require_quick_share(protocol: &str) -> Result<(), Error> {
-    match protocol {
-        QUICK_SHARE => Ok(()),
-        AIRDROP => Err(Error::Unavailable(
-            "AirDrop is not part of this version.".into(),
-        )),
-        _ => Err(Error::NotSupported(format!(
-            "Unknown protocol \"{protocol}\"."
-        ))),
-    }
 }
 
 /// Checks the files to send, and returns their names and total size.
@@ -122,7 +121,7 @@ fn inspect(paths: &[String]) -> Result<(Vec<String>, u64), Error> {
             .map_err(|e| Error::InvalidFile(format!("{name} cannot be read: {e}.")))?;
         if !info.is_file() {
             return Err(Error::InvalidFile(format!(
-                "{name} is not a file. Quick Share sends files, not folders."
+                "{name} is not a file. Choose individual files."
             )));
         }
         // The engine never finishes a transfer that has an empty file in it.
@@ -135,6 +134,31 @@ fn inspect(paths: &[String]) -> Result<(Vec<String>, u64), Error> {
         names.push(name);
     }
     Ok((names, size))
+}
+
+fn describe(device: &Device) -> String {
+    let protocol = protocol_name(&device.protocol);
+    let address = device.id.strip_prefix("airdrop:").unwrap_or(&device.id);
+    // The name comes from the other device, so control characters are escaped.
+    let line = format!("{protocol} {} {:?} at {address}", device.kind, device.name);
+    match device.problem {
+        Some(_) => format!("{line}, over Bluetooth only, so files cannot be sent"),
+        None => line,
+    }
+}
+
+/// One line for each device that came, changed or left.
+fn device_changes(before: &[Device], after: &[Device]) -> Vec<String> {
+    let came = after.iter().filter(|d| !before.contains(d)).map(|d| {
+        let known = before.iter().any(|b| b.id == d.id);
+        let what = if known { "changed" } else { "found" };
+        format!("Device {what}: {}", describe(d))
+    });
+    let left = before
+        .iter()
+        .filter(|b| !after.iter().any(|d| d.id == b.id))
+        .map(|d| format!("Device gone: {}", describe(d)));
+    came.chain(left).collect()
 }
 
 impl Service {
@@ -151,8 +175,12 @@ impl Service {
             history,
             quick_share,
             signals,
+            airdrop: AirDrop::default(),
             searching: HashSet::new(),
+            discovering: false,
             meters: HashMap::new(),
+            logged_devices: Vec::new(),
+            logged_transfers: HashMap::new(),
         }
     }
 
@@ -170,15 +198,19 @@ impl Service {
             // Without a deadline to watch, the service sleeps until something happens.
             let deadline = {
                 let state = self.state.lock();
-                state.visibility.is_visible() || !state.unanswered().is_empty()
+                state.visibility.is_visible()
+                    || state.airdrop_visibility.is_visible()
+                    || !state.unanswered().is_empty()
             };
             tokio::select! {
                 () = &mut stop => break,
                 Some(command) = commands.recv() => self.command(command).await,
+                update = self.airdrop.next() => self.air_event(update).await,
                 Some(event) = events.recv() => self.event(event).await,
                 _ = clock.tick(), if deadline => self.tick().await,
             }
         }
+        self.airdrop.shutdown().await;
         // The engine can wait for open connections, so it gets a limit.
         let _ = tokio::time::timeout(Duration::from_secs(3), self.quick_share.stop()).await;
     }
@@ -202,6 +234,9 @@ impl Service {
                 let _ = reply.send(self.search(&protocol, client, on).await);
             }
             Command::ClientGone(client) => {
+                if self.airdrop.clients.contains(&client) {
+                    let _ = self.search(AIRDROP, client.clone(), false).await;
+                }
                 if self.searching.contains(&client) {
                     let _ = self.search(QUICK_SHARE, client, false).await;
                 }
@@ -240,17 +275,275 @@ impl Service {
             Command::SetHistoryEnabled(enabled, reply) => {
                 let mut config = self.state.lock().config.clone();
                 config.history_enabled = enabled;
-                let saved = self.save(config);
-                if saved.is_ok() {
-                    self.signals.history_enabled().await;
-                }
-                let _ = reply.send(saved);
+                let _ = reply.send(self.save(config));
+            }
+            Command::SetQuickShareEnabled(enabled, reply) => {
+                let _ = reply.send(self.set_quick_share_enabled(enabled).await);
+            }
+            Command::SetAirdropEnabled(enabled, reply) => {
+                let _ = reply.send(self.set_airdrop_enabled(enabled).await);
             }
         }
     }
 
+    async fn devices_changed(&mut self) {
+        let devices = self.state.lock().devices.clone();
+        let changes = device_changes(&self.logged_devices, &devices);
+        if !changes.is_empty() {
+            for change in changes {
+                debug!("{change}");
+            }
+            let count = |protocol| {
+                devices
+                    .iter()
+                    .filter(|d| d.protocol == protocol && d.problem.is_none())
+                    .count()
+            };
+            debug!(
+                "Available devices: {} on Quick Share, {} on AirDrop",
+                count(QUICK_SHARE),
+                count(AIRDROP)
+            );
+            self.logged_devices = devices;
+        }
+        self.signals.devices().await;
+    }
+
+    async fn transfers_changed(&mut self) {
+        let transfers = self.state.lock().transfers.clone();
+        for t in &transfers {
+            if self.logged_transfers.get(&t.id) != Some(&t.state) {
+                debug!(
+                    "Transfer {}: {} {}, {:?}, {} files, {} bytes, {}",
+                    t.id,
+                    protocol_name(&t.protocol),
+                    t.direction,
+                    t.device,
+                    t.files.len(),
+                    t.size,
+                    t.state
+                );
+            }
+        }
+        self.logged_transfers = transfers.into_iter().map(|t| (t.id, t.state)).collect();
+        self.signals.transfers().await;
+    }
+
+    async fn set_quick_share_enabled(&mut self, enabled: bool) -> Result<(), Error> {
+        let mut config = self.state.lock().config.clone();
+        config.quick_share_enabled = enabled;
+        self.save(config)?;
+        if !enabled {
+            self.state.lock().visibility = Default::default();
+            // This declines requests that still wait for an answer.
+            self.apply_visibility().await;
+            let running = self.state.lock().active(QUICK_SHARE);
+            for id in running {
+                let _ = self.cancel(&id).await;
+            }
+        }
+        self.apply_discovery().await
+    }
+
+    /// Searches while Quick Share is on and a client wants its devices.
+    async fn apply_discovery(&mut self) -> Result<(), Error> {
+        let on = self.state.lock().config.quick_share_enabled && !self.searching.is_empty();
+        if on == self.discovering {
+            return Ok(());
+        }
+        self.quick_share
+            .set_discovery(on)
+            .map_err(|e| Error::Unavailable(format!("Cannot search for devices: {e:#}.")))?;
+        self.discovering = on;
+        debug!(
+            "Quick Share search {}",
+            if on { "started" } else { "stopped" }
+        );
+        // What was found before may have moved or left.
+        self.state
+            .lock()
+            .devices
+            .retain(|d| d.protocol != QUICK_SHARE);
+        self.devices_changed().await;
+        Ok(())
+    }
+
+    fn check_airdrop(&self) -> Result<(), Error> {
+        if let Some(reason) = airdrop::capability().reason {
+            return Err(Error::Unavailable(reason));
+        }
+        let state = self.state.lock();
+        if !state.config.airdrop_enabled {
+            return Err(Error::Unavailable(
+                "Enable experimental AirDrop in Settings or run polydrop airdrop on.".into(),
+            ));
+        }
+        if !state.active(QUICK_SHARE).is_empty() {
+            return Err(Error::Busy(
+                "Wait for the Quick Share transfer to finish before starting AirDrop.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn set_airdrop_enabled(&mut self, enabled: bool) -> Result<(), Error> {
+        if enabled && let Some(reason) = airdrop::capability().reason {
+            return Err(Error::Unavailable(reason));
+        }
+        let mut config = self.state.lock().config.clone();
+        config.airdrop_enabled = enabled;
+        self.save(config)?;
+        if !enabled {
+            self.hide_airdrop(String::new()).await;
+        }
+        Ok(())
+    }
+
+    async fn show_airdrop(&mut self, seconds: u32) -> Result<(), Error> {
+        if seconds == 0 {
+            self.hide_airdrop(String::new()).await;
+            return Ok(());
+        }
+        if seconds > 600 {
+            return Err(Error::NotSupported(
+                "AirDrop can run for up to 10 minutes.".into(),
+            ));
+        }
+        self.check_airdrop()?;
+        if self.airdrop.running() {
+            return Err(Error::Busy("An AirDrop session is already active.".into()));
+        }
+        self.airdrop.start(self.state.clone(), seconds);
+        self.state.lock().airdrop_status = "starting".into();
+        self.signals.airdrop_status().await;
+        Ok(())
+    }
+
+    async fn hide_airdrop(&mut self, reason: String) {
+        self.airdrop.stop();
+        let ids = {
+            let mut state = self.state.lock();
+            state.airdrop_visibility = Default::default();
+            state.airdrop_status = if self.airdrop.running() && reason.is_empty() {
+                "stopping".into()
+            } else {
+                reason
+            };
+            state.devices.retain(|d| d.protocol != AIRDROP);
+            state.active(AIRDROP)
+        };
+        for id in ids {
+            self.end(&id, TransferState::Cancelled, vec![]).await;
+        }
+        self.signals.airdrop_status().await;
+        self.signals.visibility().await;
+        self.devices_changed().await;
+    }
+
+    async fn air_event(&mut self, event: Update) {
+        match event {
+            Update::Ready(index, seconds) => {
+                {
+                    let mut state = self.state.lock();
+                    if state.airdrop_status != "starting" {
+                        return;
+                    }
+                    state.airdrop_status.clear();
+                    let _ = state.airdrop_visibility.set(seconds, now());
+                }
+                self.airdrop.ready(index);
+                self.signals.airdrop_status().await;
+                self.signals.visibility().await;
+            }
+            Update::Stopped(reason) => {
+                self.airdrop.stopped();
+                let previous = self.state.lock().airdrop_status.clone();
+                let reason =
+                    if reason.is_empty() && !matches!(previous.as_str(), "starting" | "stopping") {
+                        previous
+                    } else {
+                        reason
+                    };
+                if !reason.is_empty() {
+                    tracing::warn!("{reason}");
+                }
+                self.hide_airdrop(reason).await;
+            }
+            Update::SearchFailed => {
+                if !self.airdrop.clients.is_empty() {
+                    self.hide_airdrop(
+                        "Could not search for AirDrop devices. Check omdrop-awdl and polkit."
+                            .into(),
+                    )
+                    .await;
+                }
+            }
+            Update::Devices(devices) => {
+                if self.airdrop.clients.is_empty() {
+                    return;
+                }
+                {
+                    let mut state = self.state.lock();
+                    state.devices.retain(|d| d.protocol != AIRDROP);
+                    state.devices.extend(devices);
+                    state
+                        .devices
+                        .sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+                }
+                self.devices_changed().await;
+            }
+            Update::Request(request, reply) => {
+                let engine_id = request.engine_id.clone();
+                let listed = self.state.lock().request(request, now());
+                if let Ok(transfer) = listed {
+                    self.airdrop.incoming.insert(engine_id, reply);
+                    self.transfers_changed().await;
+                    self.signals.requested(transfer).await;
+                } else {
+                    let _ = reply.send(Decision::Decline);
+                }
+            }
+            Update::Started(id) => {
+                if self.state.lock().engine_id(&id).is_ok() {
+                    self.state.lock().start(&id);
+                    self.transfers_changed().await;
+                }
+            }
+            Update::Progress(key, done) => {
+                if let Some(id) = self.air_transfer(&key) {
+                    self.progress(&id, done).await;
+                }
+            }
+            Update::Ended(key, result, paths) => {
+                if let Some(id) = self.air_transfer(&key) {
+                    self.end(&id, result, paths).await;
+                }
+            }
+        }
+    }
+
+    // The service allocates IDs before sending. For incoming requests the
+    // connection exists first, and has its own ID until the request is listed.
+    fn air_transfer(&self, key: &str) -> Option<String> {
+        let mut state = self.state.lock();
+        if key.starts_with("airdrop:in:") {
+            state.by_engine_id(key).map(|t| t.id.clone())
+        } else {
+            state.engine_id(key).ok().map(|_| key.to_owned())
+        }
+    }
+
     async fn set_visibility(&mut self, protocol: &str, seconds: u32) -> Result<(), Error> {
-        require_quick_share(protocol)?;
+        match protocol {
+            AIRDROP => return self.show_airdrop(seconds).await,
+            QUICK_SHARE => {}
+            _ => return Err(Error::NotSupported(format!("Unknown protocol {protocol}."))),
+        }
+        if seconds != 0 && !self.state.lock().config.quick_share_enabled {
+            return Err(Error::Unavailable(
+                "Turn on Quick Share in Settings or run polydrop quick-share on.".into(),
+            ));
+        }
         self.state.lock().visibility.set(seconds, now())?;
         self.apply_visibility().await;
         Ok(())
@@ -262,6 +555,9 @@ impl Service {
         if !visible {
             let unanswered = self.state.lock().unanswered();
             for id in unanswered {
+                if self.state.lock().is_airdrop(&id) {
+                    continue;
+                }
                 let _ = self.decline(&id, TransferState::Declined).await;
             }
         }
@@ -269,47 +565,75 @@ impl Service {
     }
 
     async fn search(&mut self, protocol: &str, client: String, on: bool) -> Result<(), Error> {
-        require_quick_share(protocol)?;
-        let before = !self.searching.is_empty();
+        if protocol == AIRDROP {
+            if on {
+                if !self.airdrop.running() || self.state.lock().airdrop_status == "stopping" {
+                    return Err(Error::Unavailable(
+                        "Show this computer on AirDrop first.".into(),
+                    ));
+                }
+                self.airdrop.clients.insert(client);
+            } else {
+                self.airdrop.clients.remove(&client);
+            }
+            self.airdrop.refresh_search();
+            if self.airdrop.clients.is_empty() {
+                self.state.lock().devices.retain(|d| d.protocol != AIRDROP);
+                self.devices_changed().await;
+            }
+            return Ok(());
+        }
+        if protocol != QUICK_SHARE {
+            return Err(Error::NotSupported(format!("Unknown protocol {protocol}.")));
+        }
         if on {
             self.searching.insert(client);
         } else {
             self.searching.remove(&client);
         }
-        let after = !self.searching.is_empty();
-        if before != after {
-            self.quick_share
-                .set_discovery(after)
-                .map_err(|e| Error::Unavailable(format!("Cannot search for devices: {e:#}.")))?;
-            // What was found before may have moved or left.
-            self.state.lock().devices.clear();
-            self.signals.devices().await;
-        }
-        Ok(())
+        self.apply_discovery().await
     }
 
     async fn send(&mut self, device: &str, paths: Vec<String>) -> Result<String, Error> {
         let (names, size) = inspect(&paths)?;
         let transfer = self.state.lock().send(device, names, size)?;
-        if let Err(e) = self.quick_share.send(device, &transfer.device, paths).await {
+        if transfer.protocol == AIRDROP {
+            let name = self.state.lock().device_name.clone();
+            if let Err(e) = self.airdrop.send(&transfer, device, name, paths) {
+                self.end(&transfer.id, TransferState::Failed, vec![]).await;
+                return Err(e);
+            }
+        } else if let Err(e) = self.quick_share.send(device, &transfer.device, paths).await {
             self.end(&transfer.id, TransferState::Failed, vec![]).await;
             return Err(Error::Unavailable(format!("{e:#}.")));
         }
-        self.signals.transfers().await;
+        self.transfers_changed().await;
         Ok(transfer.id)
     }
 
     async fn accept(&mut self, id: &str) -> Result<(), Error> {
         let engine_id = self.state.lock().waiting_request(id)?;
-        self.quick_share.accept(&engine_id);
+        if self.state.lock().is_airdrop(id) {
+            self.airdrop
+                .incoming
+                .get(&engine_id)
+                .and_then(|tx| tx.send(Decision::Accept).ok())
+                .ok_or_else(|| Error::NotFound("The AirDrop sender has left.".into()))?;
+        } else {
+            self.quick_share.accept(&engine_id);
+        }
         self.state.lock().start(id);
-        self.signals.transfers().await;
+        self.transfers_changed().await;
         Ok(())
     }
 
     async fn decline(&mut self, id: &str, state: TransferState) -> Result<(), Error> {
         let engine_id = self.state.lock().waiting_request(id)?;
-        self.quick_share.reject(&engine_id);
+        if let Some(tx) = self.airdrop.incoming.get(&engine_id) {
+            let _ = tx.send(Decision::Decline);
+        } else {
+            self.quick_share.reject(&engine_id);
+        }
         self.end(id, state, vec![]).await;
         Ok(())
     }
@@ -320,7 +644,14 @@ impl Service {
         }
         // The engine confirms with an event once it has cleaned up.
         let engine_id = self.state.lock().engine_id(id)?.to_owned();
-        self.quick_share.cancel(&engine_id);
+        if self.state.lock().is_airdrop(id) {
+            if let Some(tx) = self.airdrop.incoming.get(&engine_id) {
+                let _ = tx.send(Decision::Cancel);
+            }
+            self.end(id, TransferState::Cancelled, vec![]).await;
+        } else {
+            self.quick_share.cancel(&engine_id);
+        }
         Ok(())
     }
 
@@ -339,7 +670,7 @@ impl Service {
         self.save(config)?;
         self.quick_share.set_device_name(name);
         self.state.lock().device_name = rqs_lib::device_name();
-        self.signals.device_name().await;
+
         Ok(())
     }
 
@@ -354,13 +685,17 @@ impl Service {
         config.download_dir = Some(path.clone());
         self.save(config)?;
         self.quick_share.set_download_dir(&path);
-        self.signals.download_dir().await;
+
         Ok(())
     }
 
     async fn event(&mut self, event: Event) {
         match event {
             Event::DeviceFound(device) => {
+                // The engine can still report one just after the search stops.
+                if !self.discovering {
+                    return;
+                }
                 {
                     let mut state = self.state.lock();
                     state.devices.retain(|d| d.id != device.id);
@@ -369,18 +704,18 @@ impl Service {
                         .devices
                         .sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
                 }
-                self.signals.devices().await;
+                self.devices_changed().await;
             }
             Event::DeviceGone(id) => {
                 self.state.lock().devices.retain(|d| d.id != id);
-                self.signals.devices().await;
+                self.devices_changed().await;
             }
             Event::Requested(request) => {
                 let engine_id = request.engine_id.clone();
                 let listed = self.state.lock().request(request, now());
                 match listed {
                     Ok(transfer) => {
-                        self.signals.transfers().await;
+                        self.transfers_changed().await;
                         self.signals.requested(transfer).await;
                     }
                     Err(reason) => {
@@ -397,7 +732,7 @@ impl Service {
                 if let Some(transfer) = self.state.lock().by_engine_id(&engine_id) {
                     transfer.code = code;
                 }
-                self.signals.transfers().await;
+                self.transfers_changed().await;
             }
             Event::Started(engine_id) => {
                 {
@@ -407,9 +742,18 @@ impl Service {
                         state.start(&id);
                     }
                 }
-                self.signals.transfers().await;
+                self.transfers_changed().await;
             }
-            Event::Progress(engine_id, done) => self.progress(&engine_id, done).await,
+            Event::Progress(engine_id, done) => {
+                let id = self
+                    .state
+                    .lock()
+                    .by_engine_id(&engine_id)
+                    .map(|t| t.id.clone());
+                if let Some(id) = id {
+                    self.progress(&id, done).await;
+                }
+            }
             Event::Ended(engine_id, state, paths) => {
                 let id = self
                     .state
@@ -423,10 +767,10 @@ impl Service {
         }
     }
 
-    async fn progress(&mut self, engine_id: &str, done: u64) {
+    async fn progress(&mut self, id: &str, done: u64) {
         let (id, size) = {
             let mut state = self.state.lock();
-            let Some(transfer) = state.by_engine_id(engine_id) else {
+            let Some(transfer) = state.transfers.iter_mut().find(|t| t.id == id) else {
                 return;
             };
             transfer.done = done;
@@ -450,6 +794,9 @@ impl Service {
         self.meters.remove(id);
         let (ended, keep) = {
             let mut shared = self.state.lock();
+            if let Ok(engine_id) = shared.engine_id(id) {
+                self.airdrop.forget(id, engine_id);
+            }
             (
                 shared.finish(id, state, paths),
                 shared.config.history_enabled,
@@ -459,7 +806,7 @@ impl Service {
         if keep {
             self.history.add(&transfer, now());
         }
-        self.signals.transfers().await;
+        self.transfers_changed().await;
         self.signals.finished(transfer).await;
     }
 
@@ -471,6 +818,9 @@ impl Service {
         for id in overdue {
             let _ = self.decline(&id, TransferState::Expired).await;
         }
+        if self.state.lock().airdrop_visibility.expire(now()) {
+            self.hide_airdrop(String::new()).await;
+        }
         if hide {
             self.apply_visibility().await;
         }
@@ -480,6 +830,37 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_changes_name_the_protocol() {
+        let device = |id: &str, name: &str, protocol: &str| Device {
+            id: id.into(),
+            name: name.into(),
+            kind: "phone".into(),
+            protocol: protocol.into(),
+            problem: None,
+        };
+        let galaxy = device("10.0.0.2:5000", "Galaxy", QUICK_SHARE);
+        let iphone = device("airdrop:[fe80::1%6]:8770", "iPhone\n", AIRDROP);
+        assert_eq!(
+            device_changes(std::slice::from_ref(&galaxy), std::slice::from_ref(&iphone)),
+            [
+                r#"Device found: AirDrop phone "iPhone\n" at [fe80::1%6]:8770"#,
+                r#"Device gone: Quick Share phone "Galaxy" at 10.0.0.2:5000"#,
+            ]
+        );
+        let renamed = Device {
+            name: "Pixel".into(),
+            ..galaxy.clone()
+        };
+        assert_eq!(
+            device_changes(std::slice::from_ref(&galaxy), &[renamed]),
+            [r#"Device changed: Quick Share phone "Pixel" at 10.0.0.2:5000"#]
+        );
+        assert!(
+            device_changes(std::slice::from_ref(&galaxy), std::slice::from_ref(&galaxy)).is_empty()
+        );
+    }
 
     #[test]
     fn only_readable_files_with_full_paths_are_sent() {
@@ -506,18 +887,5 @@ mod tests {
             assert!(matches!(inspect(&[bad]), Err(Error::InvalidFile(_))));
         }
         assert!(inspect(&[]).is_err());
-    }
-
-    #[test]
-    fn airdrop_is_refused_with_a_reason() {
-        assert!(require_quick_share(QUICK_SHARE).is_ok());
-        assert!(matches!(
-            require_quick_share(AIRDROP),
-            Err(Error::Unavailable(_))
-        ));
-        assert!(matches!(
-            require_quick_share("fax"),
-            Err(Error::NotSupported(_))
-        ));
     }
 }

@@ -129,8 +129,11 @@ impl Bus {
 
     #[zbus(property)]
     async fn visibility(&self) -> HashMap<String, u64> {
-        let until = self.state.lock().visibility.until();
-        HashMap::from([(QUICK_SHARE.into(), until), (AIRDROP.into(), 0)])
+        let state = self.state.lock();
+        HashMap::from([
+            (QUICK_SHARE.into(), state.visibility.until()),
+            (AIRDROP.into(), state.airdrop_visibility.until()),
+        ])
     }
 
     #[zbus(property)]
@@ -145,15 +148,7 @@ impl Bus {
                     reason: None,
                 },
             ),
-            (
-                AIRDROP.into(),
-                Capability {
-                    available: false,
-                    keeps_wifi: false,
-                    experimental: true,
-                    reason: Some("AirDrop is not part of this version.".into()),
-                },
-            ),
+            (AIRDROP.into(), crate::airdrop::capability()),
         ])
     }
 
@@ -190,15 +185,30 @@ impl Bus {
     }
 
     #[zbus(property)]
+    async fn quick_share_enabled(&self) -> bool {
+        self.state.lock().config.quick_share_enabled
+    }
+
+    #[zbus(property)]
+    async fn set_quick_share_enabled(&self, enabled: bool) -> fdo::Result<()> {
+        self.set(|reply| Command::SetQuickShareEnabled(enabled, reply))
+            .await
+    }
+
+    #[zbus(property)]
     async fn airdrop_enabled(&self) -> bool {
         self.state.lock().config.airdrop_enabled
     }
 
     #[zbus(property)]
-    async fn set_airdrop_enabled(&self, _enabled: bool) -> fdo::Result<()> {
-        Err(fdo::Error::NotSupported(
-            "AirDrop is not part of this version.".into(),
-        ))
+    async fn set_airdrop_enabled(&self, enabled: bool) -> fdo::Result<()> {
+        self.set(|reply| Command::SetAirdropEnabled(enabled, reply))
+            .await
+    }
+
+    #[zbus(property)]
+    async fn airdrop_status(&self) -> String {
+        self.state.lock().airdrop_status.clone()
     }
 
     #[zbus(signal)]
@@ -289,32 +299,12 @@ impl Signals {
         );
     }
 
-    pub async fn device_name(&self) {
+    pub async fn airdrop_status(&self) {
         log_signal(
             self.0
                 .get()
                 .await
-                .device_name_changed(self.0.signal_emitter())
-                .await,
-        );
-    }
-
-    pub async fn download_dir(&self) {
-        log_signal(
-            self.0
-                .get()
-                .await
-                .download_dir_changed(self.0.signal_emitter())
-                .await,
-        );
-    }
-
-    pub async fn history_enabled(&self) {
-        log_signal(
-            self.0
-                .get()
-                .await
-                .history_enabled_changed(self.0.signal_emitter())
+                .airdrop_status_changed(self.0.signal_emitter())
                 .await,
         );
     }

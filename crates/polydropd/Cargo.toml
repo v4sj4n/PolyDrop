@@ -15,8 +15,13 @@ polydrop-dbus.workspace = true
 rqs_lib = { path = "../../vendor/quickshare/core_lib" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "net"] }
 toml = "1"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zbus = { workspace = true, features = ["tokio"] }
+owly-airdrop = { git = "https://github.com/t4t5/owly", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2" }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+[dev-dependencies]
+tempfile = "3"
