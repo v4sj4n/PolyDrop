@@ -151,9 +151,18 @@ impl MDnsDiscovery {
                                     // A cached peer is probed again only when this
                                     // resolve moves it: a new address or port is
                                     // otherwise ignored until ServiceRemoved.
-                                    if !needs_probe(cache.get(&fullname), &candidates, port)
-                                        || probing.contains_key(&fullname)
-                                    {
+                                    if !needs_probe(cache.get(&fullname), &candidates, port) {
+                                        // A new TXT record can rename a reachable peer in place.
+                                        if let Some(peer) = cache.get_mut(&fullname).filter(|peer| peer.name.as_ref() != Some(&dn))
+                                        {
+                                            #[cfg(feature = "experimental")]
+                                            crate::hdl::note_lan_peer(&dn);
+                                            peer.name = Some(dn);
+                                            let _ = self.sender.send(peer.clone());
+                                        }
+                                        continue;
+                                    }
+                                    if probing.contains_key(&fullname) {
                                         continue;
                                     }
 
@@ -186,10 +195,15 @@ impl MDnsDiscovery {
                                     if let Some(id) = should_remove {
                                         info!("ServiceRemoved: Remove a previous service: {}", fullname);
                                         cache.remove(&fullname);
-                                        let _ = self.sender.send(EndpointInfo {
-                                            id,
-                                            ..Default::default()
-                                        });
+                                        // A renamed peer comes back as a new service at
+                                        // the same address, often before the old one
+                                        // expires. It has not gone.
+                                        if !cache.values().any(|peer| peer.id == id) {
+                                            let _ = self.sender.send(EndpointInfo {
+                                                id,
+                                                ..Default::default()
+                                            });
+                                        }
                                     }
                                 }
                                 ServiceEvent::SearchStarted(_) | ServiceEvent::SearchStopped(_) => {}

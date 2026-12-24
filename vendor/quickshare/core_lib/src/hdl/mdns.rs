@@ -43,9 +43,9 @@ pub struct MDnsServer {
     ble_receiver: Receiver<()>,
     visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
     visibility_receiver: watch::Receiver<Visibility>,
-    // Ticks when the user renames the device; the new name is read from
-    // `device_name()` rather than carried on the channel.
-    device_name_receiver: watch::Receiver<()>,
+    // Changes when the user renames the device. It carries the new endpoint ID;
+    // the new name is read from `device_name()`.
+    device_name_receiver: watch::Receiver<[u8; 4]>,
     // Ticks when the window is (re)opened; we re-announce the unchanged record
     // so a peer that began browsing after startup can still find us.
     reannounce_receiver: watch::Receiver<()>,
@@ -62,7 +62,7 @@ impl MDnsServer {
         ble_receiver: Receiver<()>,
         visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
         visibility_receiver: watch::Receiver<Visibility>,
-        device_name_receiver: watch::Receiver<()>,
+        device_name_receiver: watch::Receiver<[u8; 4]>,
         reannounce_receiver: watch::Receiver<()>,
     ) -> Result<Self, anyhow::Error> {
         let device_type = DeviceType::Laptop;
@@ -155,12 +155,17 @@ impl MDnsServer {
                     }
                 }
                 _ = self.device_name_receiver.changed() => {
-                    self.device_name_receiver.borrow_and_update();
+                    self.endpoint_id = *self.device_name_receiver.borrow_and_update();
 
-                    // The instance name is derived from the endpoint id, not the
-                    // device name, so the fullname is unchanged and there is no
-                    // stale record to unregister - upstream documents calling
-                    // register() again as the way to re-announce updated info.
+                    // The instance name is derived from the endpoint id. A phone
+                    // that already lists us does not read the record of a known
+                    // instance again, so withdraw it and announce a new one.
+                    if visibility != Visibility::Invisible {
+                        let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
+                        if let Err(e) = receiver.recv_async().await {
+                            debug!("{INNER_NAME}: unregister did not report back: {e}");
+                        }
+                    }
                     let rebuilt = Self::build_service(
                         self.endpoint_id,
                         self.service_port,
@@ -284,5 +289,60 @@ impl MDnsServer {
         si.set_interfaces(vec![IfKind::IPv4]);
 
         Ok(si)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mdns_sd::ServiceEvent;
+
+    use super::*;
+    use crate::utils::parse_endpoint_info;
+
+    /// Phones only read a new name from an instance they have not seen before.
+    #[tokio::test]
+    #[ignore = "needs a network that carries multicast"]
+    async fn a_rename_withdraws_the_old_instance_and_announces_a_new_one() {
+        let (_ble, ble) = tokio::sync::broadcast::channel(1);
+        let (visibility, visible) = watch::channel(Visibility::Visible);
+        let (names, name) = watch::channel(*b"old1");
+        let (_reannounce, reannounce) = watch::channel(());
+        let visibility = Arc::new(Mutex::new(visibility));
+        let mut server =
+            MDnsServer::new(*b"old1", 45_678, ble, visibility, visible, name, reannounce).unwrap();
+        let ctk = CancellationToken::new();
+        let task = tokio::spawn({
+            let ctk = ctk.clone();
+            async move { server.run(ctk).await }
+        });
+
+        let browser = ServiceDaemon::new().unwrap();
+        let events = browser.browse("_FC9F5ED42C8A._tcp.local.").unwrap();
+        let instance = |id: &[u8; 4]| format!("{}._FC9F5ED42C8A._tcp.local.", gen_mdns_name(*id));
+        let (old, new) = (instance(b"old1"), instance(b"new2"));
+        let (mut removed, mut resolved) = (false, false);
+        // Stands in for a multicast packet that never arrives.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !(removed && resolved) {
+                match events.recv_async().await.unwrap() {
+                    ServiceEvent::ServiceResolved(s) if s.get_fullname() == old => {
+                        names.send_replace(*b"new2");
+                    }
+                    ServiceEvent::ServiceResolved(s) if s.get_fullname() == new => {
+                        let info = s.get_property("n").unwrap().val_str().to_owned();
+                        let record = parse_endpoint_info(&info).unwrap();
+                        assert_eq!(record.device_name, Some(device_name()));
+                        resolved = true;
+                    }
+                    ServiceEvent::ServiceRemoved(_, s) if s == old => removed = true,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the rename did not reach the network");
+        ctk.cancel();
+        task.await.unwrap().unwrap();
+        browser.shutdown().unwrap();
     }
 }

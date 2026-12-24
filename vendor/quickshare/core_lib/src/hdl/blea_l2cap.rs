@@ -65,7 +65,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::ble_receiver::{ActivePeer, LE_DYNAMIC_PSMS};
-use super::blea_recv_linux::{claim_session, run_inbound_session, splice_upgraded};
+use super::blea_recv_linux::{claim_session, ready_upgrade, run_inbound_session, splice_upgraded};
 use super::blea_send::{build_multiplex_connection_request, BleChannel, NEARBY_SHARING_HASH};
 use crate::channel::ChannelMessage;
 
@@ -594,7 +594,7 @@ pub async fn open_l2cap(peripheral: Peripheral, psm: u16) -> Result<BleChannel, 
 pub(super) struct L2capReceiver {
     /// The full advertisement, for a peer that asks for it here and not over
     /// GATT.
-    pub(super) advertisement: Arc<[u8]>,
+    pub(super) advertisement: Arc<Mutex<Vec<u8>>>,
     /// Shared with the GATT socket: one BLE session at a time, whichever of
     /// the two it arrives on.
     pub(super) active: Arc<Mutex<ActivePeer>>,
@@ -716,12 +716,10 @@ where
 /// One channel a peer opened to us, from its first request to the end of the
 /// session it carries.
 async fn serve_channel(mut stream: Stream, device: String, receiver: L2capReceiver) {
-    match tokio::time::timeout(
-        SETUP_BOUND,
-        serve_requests(&mut stream, &receiver.advertisement),
-    )
-    .await
-    {
+    let Ok(advertisement) = receiver.advertisement.lock().map(|slot| slot.clone()) else {
+        return;
+    };
+    match tokio::time::timeout(SETUP_BOUND, serve_requests(&mut stream, &advertisement)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             debug!("{INNER_NAME}: {device} left without a data connection: {e:#}");
@@ -789,11 +787,12 @@ async fn serve_channel(mut stream: Stream, device: String, receiver: L2capReceiv
 async fn pump_inbound(
     mut link: Link,
     mut ours: DuplexStream,
-    mut upgrade_rx: mpsc::UnboundedReceiver<tokio::net::TcpStream>,
-    mut switch_rx: mpsc::UnboundedReceiver<()>,
+    upgrade_rx: mpsc::UnboundedReceiver<tokio::net::TcpStream>,
+    switch_rx: mpsc::UnboundedReceiver<()>,
 ) {
     let mut pending: Vec<u8> = Vec::new();
-    let mut upgraded: Option<tokio::net::TcpStream> = None;
+    let upgrade = ready_upgrade(upgrade_rx, switch_rx).fuse();
+    tokio::pin!(upgrade);
 
     loop {
         let mut buf = [0u8; 8192];
@@ -829,16 +828,7 @@ async fn pump_inbound(
                 }
             }
 
-            Some(sock) = upgrade_rx.recv() => {
-                info!("{INNER_NAME}: upgraded socket ready, holding for SAFE_TO_CLOSE");
-                upgraded = Some(sock);
-            }
-
-            Some(()) = switch_rx.recv() => {
-                let Some(sock) = upgraded.take() else {
-                    warn!("{INNER_NAME}: asked to switch but no upgraded socket arrived");
-                    continue;
-                };
+            Some(sock) = &mut upgrade => {
                 // What is still owed to this channel. InboundRequest writes
                 // SAFE_TO_CLOSE before it signals the switch, so it is already
                 // in the duplex: stop at the first read that would wait.

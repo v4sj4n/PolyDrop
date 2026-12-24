@@ -122,6 +122,7 @@ pub struct InboundRequest<S> {
     prof_write: std::time::Duration,
     prof_bytes: u64,
     prof_since: Option<std::time::Instant>,
+    accepted_at: Option<std::time::Instant>,
     /// Soft-AP for the WIFI_HOTSPOT upgrade, held for the life of the transfer
     /// so tethering is torn down with the request rather than left running.
     #[cfg(all(feature = "experimental", target_os = "windows"))]
@@ -209,6 +210,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             prof_write: std::time::Duration::ZERO,
             prof_bytes: 0,
             prof_since: None,
+            accepted_at: None,
             #[cfg(all(
                 feature = "experimental",
                 any(target_os = "linux", target_os = "windows")
@@ -801,9 +803,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         // arrives from the P2P subnet - anything from the LAN subnet (192.168.1.x)
         // is the phone still talking over WiFi-LAN and is *not* evidence the
         // upgrade worked.
-        self.spawn_upgrade_listener(port);
-
-        Ok(())
+        self.ensure_upgrade_listener(port).await
     }
 
     /// Our IPv4 on the local network, for a WIFI_LAN upgrade offer.
@@ -941,20 +941,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         feature = "experimental",
         any(target_os = "linux", target_os = "windows")
     ))]
-    async fn offer_wifi_lan_upgrade(&mut self) -> Result<(), anyhow::Error> {
+    async fn offer_wifi_lan_upgrade(
+        &mut self,
+        ip: std::net::Ipv4Addr,
+    ) -> Result<(), anyhow::Error> {
         use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
             upgrade_path_info::{Medium, WifiLanSocket},
             EventType, UpgradePathInfo,
         };
         use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
 
-        let Some(ip) = Self::lan_ipv4() else {
-            warn!("Bandwidth upgrade: no LAN address to offer; staying on the prior channel");
-            return Ok(());
-        };
-
         let port: u16 = 8899;
-        self.ensure_upgrade_listener(port).await;
+        self.ensure_upgrade_listener(port).await?;
 
         let frame = OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -982,7 +980,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         };
 
         self.encrypt_and_send(&frame).await?;
-        info!("Bandwidth upgrade: offered WIFI_LAN ({ip}:{port})");
+        info!(target: "rqs_lib::transport", "Offered a switch to LAN on port {port}");
+        debug!("Bandwidth upgrade: offered WIFI_LAN ({ip}:{port})");
         Ok(())
     }
 
@@ -1006,9 +1005,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         any(target_os = "linux", target_os = "windows")
     ))]
     async fn offer_upgrade_paths(&mut self) {
-        let have_lan = Self::lan_ipv4().is_some();
+        let lan = Self::lan_ipv4();
         let Some(offer) =
-            next_upgrade_offer(have_lan, self.lan_upgrade_failed, self.upgrade_offered)
+            next_upgrade_offer(lan.is_some(), self.lan_upgrade_failed, self.upgrade_offered)
         else {
             debug!(
                 "Bandwidth upgrade: {:?} already offered",
@@ -1016,14 +1015,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             );
             return;
         };
-        self.upgrade_offered = Some(offer);
-
-        let sent = match offer {
-            UpgradeOffer::WifiLan => self.offer_wifi_lan_upgrade().await,
-            UpgradeOffer::WifiHotspot => self.offer_wifi_hotspot_upgrade().await,
+        let sent = match (offer, lan) {
+            (UpgradeOffer::WifiLan, Some(ip)) => self.offer_wifi_lan_upgrade(ip).await,
+            (UpgradeOffer::WifiLan, None) => return,
+            (UpgradeOffer::WifiHotspot, _) => self.offer_wifi_hotspot_upgrade().await,
         };
         if let Err(e) = sent {
             warn!("Bandwidth upgrade: offering {offer:?} failed: {e}");
+        } else {
+            self.upgrade_offered = Some(offer);
         }
     }
 
@@ -1038,7 +1038,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
     async fn upgrade_failed(&mut self, medium: Option<UpgradeOffer>) {
         match medium {
             Some(UpgradeOffer::WifiLan) => {
-                info!("Bandwidth upgrade: the phone can't reach us on the LAN; trying the hotspot");
+                info!(target: "rqs_lib::transport", "Phone declined the LAN upgrade");
                 self.lan_upgrade_failed = true;
                 if self.can_upgrade() && self.state.state == State::ReceivingFiles {
                     self.offer_upgrade_paths().await;
@@ -1079,10 +1079,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
 
         info!("Bandwidth upgrade: the phone is back on Wi-Fi; offering WIFI_LAN again");
         self.lan_upgrade_failed = false;
-        self.upgrade_offered = Some(UpgradeOffer::WifiLan);
-        if let Err(e) = self.offer_wifi_lan_upgrade().await {
-            warn!("Bandwidth upgrade: offering WIFI_LAN again failed: {e}");
-        }
+        self.upgrade_offered = None;
+        self.offer_upgrade_paths().await;
     }
 
     #[cfg(not(all(
@@ -1091,52 +1089,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
     )))]
     async fn offer_upgrade_paths(&mut self) {}
 
-    /// Bind 0.0.0.0:`port` and serve it with `serve_upgrade_listener` for as
-    /// long as this transfer lasts. Shared by the hotspot, WIFI_LAN and WiFi
-    /// Direct offers - only the medium and credentials differ, never what
-    /// happens once the peer connects.
+    /// Bind before advertising the port. A phone can connect as soon as it
+    /// sees the offer. A failed bind leaves Bluetooth usable and allows retry.
     #[cfg(all(
         feature = "experimental",
         any(target_os = "linux", target_os = "windows")
     ))]
-    fn spawn_upgrade_listener(&self, port: u16) {
-        let upgrade_tx = self.upgrade_tx.clone();
-        let expected = self.peer_endpoint_id.clone();
-        let session = self.upgrade_session.clone();
-        tokio::spawn(async move {
-            match tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await {
-                Ok(listener) => {
-                    info!("Bandwidth upgrade: listening on 0.0.0.0:{port}");
-                    serve_upgrade_listener(listener, expected, upgrade_tx, session).await;
-                }
-                // AddrInUse means a listener is still up for another transfer.
-                // This one still works - it just stays on the prior channel -
-                // so say which it is rather than failing opaquely.
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => warn!(
-                    "Bandwidth upgrade: port {port} is held by another transfer; staying on the \
-                     prior channel"
-                ),
-                Err(e) => warn!("Bandwidth upgrade: bind failed: {e}"),
-            }
-        });
-    }
-
-    /// Accept the upgraded channel on `port`, introduce it, and hand it to the
-    /// bridge.
-    #[cfg(all(
-        feature = "experimental",
-        any(target_os = "linux", target_os = "windows")
-    ))]
-    async fn ensure_upgrade_listener(&mut self, port: u16) {
-        // Idempotent: a transfer may offer both WIFI_LAN and WIFI_HOTSPOT, and
-        // one listener on 0.0.0.0 accepts the phone on whichever interface it
-        // reaches us - a second bind would only fail AddrInUse.
+    async fn ensure_upgrade_listener(&mut self, port: u16) -> Result<(), anyhow::Error> {
         if self.upgrade_listener_started {
-            return;
+            return Ok(());
         }
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+            .await
+            .inspect_err(|e| {
+                warn!(target: "rqs_lib::transport", "Cannot listen on TCP port {port} for a LAN upgrade: {e}");
+            })?;
         self.upgrade_listener_started = true;
-
-        self.spawn_upgrade_listener(port);
+        tokio::spawn(serve_upgrade_listener(
+            listener,
+            self.peer_endpoint_id.clone(),
+            self.upgrade_tx.clone(),
+            self.upgrade_session.clone(),
+        ));
+        Ok(())
     }
 
     /// Bring up the Windows soft-AP and start accepting the upgraded channel,
@@ -1198,20 +1173,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         self.hotspot = Some(handle);
         self.hotspot_creds = Some(creds);
 
-        // One 0.0.0.0 listener accepts the phone on whichever interface it
-        // reaches us, LAN or the AP - so when both mediums are offered and the
-        // WIFI_LAN offer already bound it, don't bind a second and trip
-        // AddrInUse (which logged a misleading "held by a previous transfer" for
-        // the *same* transfer). The AP itself is still up; only the redundant
-        // listener is skipped. Same guard as ensure_upgrade_listener.
-        if self.upgrade_listener_started {
-            return Ok(());
-        }
-        self.upgrade_listener_started = true;
-
-        self.spawn_upgrade_listener(port);
-
-        Ok(())
+        self.ensure_upgrade_listener(port).await
     }
 
     /// Offer WIFI_HOTSPOT. Unlike the WiFi Direct frame this one is
@@ -1558,7 +1520,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                                         "text payload arrived before the transfer was accepted"
                                     ));
                                 }
-                                info!("Transfer finished");
+                                if let Some(start) = self.accepted_at {
+                                    info!(target: "rqs_lib::transport", "Received files in {} ms after acceptance", start.elapsed().as_millis());
+                                }
                                 let end_index =
                                     buffer.iter().position(|&b| b == 16).unwrap_or(buffer.len());
                                 let payload = std::str::from_utf8(&buffer[..end_index])?.to_owned();
@@ -1672,6 +1636,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                             self.prof_write += prof_w.elapsed();
                             self.prof_bytes += chunk_size as u64;
                             let now = std::time::Instant::now();
+                            if self.prof_since.is_none() {
+                                if let Some(start) = self.accepted_at {
+                                    info!(target: "rqs_lib::transport", "First file chunk after {} ms", now.duration_since(start).as_millis());
+                                }
+                            }
                             let since = *self.prof_since.get_or_insert(now);
                             let elapsed = now.duration_since(since);
                             if elapsed >= Duration::from_secs(5) {
@@ -1728,7 +1697,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                                 }
                             }
                             if self.state.transferred_files.is_empty() {
-                                info!("Transfer finished");
+                                if let Some(start) = self.accepted_at {
+                                    info!(target: "rqs_lib::transport", "Received files in {} ms after acceptance", start.elapsed().as_millis());
+                                }
                                 self.update_state(
                                     |e| {
                                         e.state = State::Finished;
@@ -2228,6 +2199,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
     }
 
     async fn accept_transfer(&mut self) -> Result<(), anyhow::Error> {
+        self.accepted_at = Some(std::time::Instant::now());
+        let transport = if self.can_upgrade() {
+            "Bluetooth"
+        } else {
+            "LAN"
+        };
+        info!(target: "rqs_lib::transport", "Accepted Quick Share request over {transport}");
         let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
 
         let dir = get_download_dir();
@@ -2823,8 +2801,10 @@ pub(crate) async fn introduce_upgraded_channel(
             ..Default::default()
         }),
     };
-    let data = ack.encode_to_vec();
-    socket.write_all(&(data.len() as u32).to_be_bytes()).await?;
+    // A separate four-byte write can leave the ACK body waiting on a delayed TCP ACK.
+    let mut data = Vec::with_capacity(4 + ack.encoded_len());
+    data.extend_from_slice(&(ack.encoded_len() as u32).to_be_bytes());
+    ack.encode(&mut data)?;
     socket.write_all(&data).await?;
     socket.flush().await?;
     info!("Bandwidth upgrade: sent CLIENT_INTRODUCTION_ACK");
@@ -2912,6 +2892,23 @@ mod tests {
         assert!(!v4.is_link_local());
         assert!(!(v4.octets()[0] == 192 && v4.octets()[1] == 168 && v4.octets()[2] == 137));
         assert!(!(v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64));
+    }
+
+    #[tokio::test]
+    async fn upgrade_port_is_ready_before_the_offer_and_can_retry_a_failed_bind() {
+        let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = held.local_addr().unwrap();
+        let (_peer, ours) = tokio::io::duplex(1024);
+        let mut request =
+            InboundRequest::new(ours, "ble".into(), tokio::sync::broadcast::channel(8).0);
+        assert!(request.ensure_upgrade_listener(addr.port()).await.is_err());
+        assert!(!request.upgrade_listener_started);
+        drop(held);
+
+        request.ensure_upgrade_listener(addr.port()).await.unwrap();
+        // No yield to the spawned task. The listener must already be bound.
+        assert!(std::net::TcpListener::bind(addr).is_err());
+        request.ensure_upgrade_listener(addr.port()).await.unwrap();
     }
 
     /// A length-prefixed CLIENT_INTRODUCTION, as the phone sends it on the

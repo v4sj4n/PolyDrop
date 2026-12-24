@@ -658,6 +658,22 @@ fn list_peer(
     let _ = sender.send(ei);
 }
 
+/// A sender may have missed our original LAN announcement. Reuse discovery's
+/// existing scan and limit multicast traffic even if many phones are sharing.
+/// The mDNS task ignores reannouncements while hidden.
+#[cfg(target_os = "linux")]
+fn refresh_lan(
+    data: &HashMap<Uuid, Vec<u8>>,
+    now: std::time::Instant,
+    next: &mut std::time::Instant,
+    reannounce: &tokio::sync::watch::Sender<()>,
+) {
+    if now >= *next && super::ble::carries_sharing(data) {
+        *next = now + std::time::Duration::from_secs(5);
+        let _ = reannounce.send(());
+    }
+}
+
 pub struct BleDiscovery {
     adapter: Adapter,
     sender: Sender<EndpointInfo>,
@@ -677,7 +693,13 @@ impl BleDiscovery {
         })
     }
 
-    pub async fn run(self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
+    pub async fn run(
+        self,
+        ctk: CancellationToken,
+        #[cfg(target_os = "linux")] reannounce: tokio::sync::watch::Sender<()>,
+    ) -> Result<(), anyhow::Error> {
+        #[cfg(target_os = "linux")]
+        let mut next_refresh = std::time::Instant::now();
         info!("{INNER_NAME}: service starting");
 
         let mut events = self.adapter.events().await?;
@@ -801,6 +823,8 @@ impl BleDiscovery {
                     let mut advertised: Option<Vec<u8>> = None;
                     let id = match e {
                         CentralEvent::ServiceDataAdvertisement { id, service_data } => {
+                            #[cfg(target_os = "linux")]
+                            refresh_lan(&service_data, std::time::Instant::now(), &mut next_refresh, &reannounce);
                             if let Some(data) = service_data.get(&SERVICE_UUID_COPRESENCE) {
                                 // The bytes, not just the key. Logging only the
                                 // UUID meant a parse failure was indistinguishable
@@ -1050,6 +1074,28 @@ impl BleDiscovery {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{PeerPsms, MAX_PEER_PSMS};
+
+    #[test]
+    fn refreshes_lan_only_for_quick_share_and_limits_repeats() {
+        use std::time::{Duration, Instant};
+        let mut now = Instant::now();
+        let mut next = now;
+        let (sender, mut receiver) = tokio::sync::watch::channel(());
+        let uuid = uuid::uuid!("0000fe2c-0000-1000-8000-00805f9b34fb");
+        let mut data = std::collections::HashMap::from([(uuid, vec![1, 2, 3])]);
+        super::refresh_lan(&data, now, &mut next, &sender);
+        assert!(!receiver.has_changed().unwrap());
+
+        data.insert(uuid, vec![0xfc, 0x12, 0x8e, 0x00]);
+        super::refresh_lan(&data, now, &mut next, &sender);
+        assert!(receiver.has_changed().unwrap());
+        receiver.borrow_and_update();
+        super::refresh_lan(&data, now, &mut next, &sender);
+        assert!(!receiver.has_changed().unwrap());
+        now += Duration::from_secs(5);
+        super::refresh_lan(&data, now, &mut next, &sender);
+        assert!(receiver.has_changed().unwrap());
+    }
 
     #[test]
     fn peer_psms_stay_bounded_and_drop_the_oldest() {

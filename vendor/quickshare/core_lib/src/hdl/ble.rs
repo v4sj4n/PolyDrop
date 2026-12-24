@@ -628,7 +628,7 @@ fn follow_service_data(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn carries_sharing(service_data: &std::collections::HashMap<Uuid, Vec<u8>>) -> bool {
+pub(super) fn carries_sharing(service_data: &std::collections::HashMap<Uuid, Vec<u8>>) -> bool {
     service_data
         .get(&SERVICE_UUID_SHARING)
         .is_some_and(|data| data.starts_with(&SHARING_PREFIX))

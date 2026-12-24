@@ -51,25 +51,23 @@ const BLE_SOCKET_CLIENT_TX_UUID: Uuid = uuid!("00000100-0004-1000-8000-001a11000
 const BLE_SOCKET_SERVER_TX_UUID: Uuid = uuid!("00000100-0004-1000-8000-001a11000102");
 
 pub struct BleReceiverAdvertiser {
-    endpoint_id: [u8; 4],
     device_type: u8,
-    name: String,
+    // The endpoint ID to advertise, replaced on every rename.
+    names: watch::Receiver<[u8; 4]>,
     sender: tokio::sync::broadcast::Sender<ChannelMessage>,
     visibility: watch::Receiver<Visibility>,
 }
 
 impl BleReceiverAdvertiser {
     pub fn new(
-        endpoint_id: [u8; 4],
         device_type: u8,
-        name: String,
+        names: watch::Receiver<[u8; 4]>,
         sender: tokio::sync::broadcast::Sender<ChannelMessage>,
         visibility: watch::Receiver<Visibility>,
     ) -> Self {
         Self {
-            endpoint_id,
             device_type,
-            name,
+            names,
             sender,
             visibility,
         }
@@ -100,17 +98,18 @@ impl BleReceiverAdvertiser {
         // Only where the full advertisement can be broadcast as well, which
         // takes extended advertising and room for it: `build_advertisement_header`
         // says why a channel offered without that is worse than none.
-        let with_channel = |psm| {
-            ble_receiver::build_full_receiver_advertisement(
-                &self.endpoint_id,
-                self.device_type,
-                &self.name,
-                psm,
-            )
-        };
+        let mut names = self.names.clone();
+        // A rename while Bluetooth was off has already replaced the first ID.
+        let mut endpoint_id = *names.borrow_and_update();
+        let mut name = crate::utils::device_name();
         let l2cap = match L2capListener::bind().await {
             Ok(listener) => {
-                let broadcast = with_channel(Some(listener.psm()));
+                let broadcast = ble_receiver::build_full_receiver_advertisement(
+                    &endpoint_id,
+                    self.device_type,
+                    &name,
+                    Some(listener.psm()),
+                );
                 if can_broadcast(&adapter, broadcast.len()).await {
                     info!(
                         "{INNER_NAME}: taking L2CAP connections on channel {:#06x}",
@@ -139,15 +138,10 @@ impl BleReceiverAdvertiser {
         // Both exist without the channel as well. That pair is all there is
         // when no channel is offered, and what goes out when BlueZ refuses the
         // broadcast a channel needs - see `advertise_all`.
-        let plain_advertisement = with_channel(None);
-        let plain_header = ble_receiver::build_advertisement_header(&plain_advertisement, None);
-        let full_advertisement = match psm {
-            Some(psm) => with_channel(Some(psm)),
-            None => plain_advertisement.clone(),
-        };
+        let mut offer = Offer::new(&endpoint_id, self.device_type, &name, psm);
         // What slot 0 answers with: whichever form the header on the air
         // points at, which `advertise_all` decides each time it advertises.
-        let served = Arc::new(Mutex::new(full_advertisement.clone()));
+        let served = Arc::new(Mutex::new(offer.plain_advertisement.clone()));
 
         // Channels and state shared with GATT handlers
         let inbound_slot: Arc<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> =
@@ -502,7 +496,7 @@ impl BleReceiverAdvertiser {
         // Ends with `ctk`, which closes the channel to new connections.
         if let Some(listener) = l2cap {
             let receiver = L2capReceiver {
-                advertisement: full_advertisement.clone().into(),
+                advertisement: served.clone(),
                 active: active.clone(),
                 adapter: adapter.clone(),
                 sender: self.sender.clone(),
@@ -511,49 +505,6 @@ impl BleReceiverAdvertiser {
             tokio::spawn(listener.serve(receiver, ctk.clone()));
         }
 
-        // --- Advertise connectable 0xFEF3 service ---
-        // A legacy BLE advertising packet is capped at 31 bytes total: Flags
-        // (3 B) + the 0xFEF3 Service UUID (4 B) + the header as 0xFEF3 service
-        // data (4 + 17 B) = 28 B. Anything over 31 would make BlueZ switch to
-        // Bluetooth 5 Extended Advertising, which Android's legacy scanner
-        // cannot see. The header is what tells the phone's scan that there is a
-        // NearbySharing advertisement to read; with the bare UUID alone the
-        // phone almost never connects. It then reads the full advertisement
-        // (name + endpoint) over GATT slot 0.
-        let header_only = |header: Vec<u8>| Advertisement {
-            advertisement_type: bluer::adv::Type::Peripheral,
-            service_uuids: vec![COPRESENCE_SERVICE_UUID].into_iter().collect(),
-            service_data: [(COPRESENCE_SERVICE_UUID, header)].into_iter().collect(),
-            discoverable: Some(true),
-            min_interval: Some(ADV_MIN_INTERVAL),
-            max_interval: Some(ADV_MAX_INTERVAL),
-            ..Default::default()
-        };
-        // With a channel on offer the full advertisement goes on the air too,
-        // in a second, extended advertisement, as a phone's own does. A phone
-        // that sees it needs no connection to list us, and goes on listing us.
-        let mut offer = Offer {
-            with_channel: psm.map(|psm| ChannelOffer {
-                broadcast: Advertisement {
-                    advertisement_type: bluer::adv::Type::Peripheral,
-                    service_data: [(COPRESENCE_SERVICE_UUID, full_advertisement.clone())]
-                        .into_iter()
-                        .collect(),
-                    discoverable: Some(true),
-                    secondary_channel: Some(SecondaryChannel::OneM),
-                    min_interval: Some(ADV_MIN_INTERVAL),
-                    max_interval: Some(ADV_MAX_INTERVAL),
-                    ..Default::default()
-                },
-                header: header_only(ble_receiver::build_advertisement_header(
-                    &full_advertisement,
-                    Some(psm),
-                )),
-                advertisement: full_advertisement.clone(),
-            }),
-            plain_header: header_only(plain_header),
-            plain_advertisement,
-        };
         // Hidden means hidden on BLE too, not only on mDNS. The GATT
         // application stays registered either way; it costs no airtime.
         let mut on_air = if *self.visibility.borrow() == Visibility::Invisible {
@@ -583,9 +534,8 @@ impl BleReceiverAdvertiser {
 
                 let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Vec<u8>>();
                 let (down_tx, mut down_rx) = mpsc::unbounded_channel::<()>();
-                let (upgrade_tx, mut upgrade_rx) =
-                    mpsc::unbounded_channel::<tokio::net::TcpStream>();
-                let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<()>();
+                let (upgrade_tx, upgrade_rx) = mpsc::unbounded_channel::<tokio::net::TcpStream>();
+                let (switch_tx, switch_rx) = mpsc::unbounded_channel::<()>();
                 let (mut ours, theirs) = tokio::io::duplex(256 * 1024);
 
                 *session_inbound_slot.lock().unwrap() = Some(inbound_tx);
@@ -620,7 +570,8 @@ impl BleReceiverAdvertiser {
 
                 tokio::spawn(async move {
                     let mut pending = Vec::new();
-                    let mut upgraded: Option<tokio::net::TcpStream> = None;
+                    let upgrade = ready_upgrade(upgrade_rx, switch_rx).fuse();
+                    tokio::pin!(upgrade);
 
                     loop {
                         tokio::select! {
@@ -655,65 +606,56 @@ impl BleReceiverAdvertiser {
                                     }
                                 }
                             }
-                            Some(sock) = upgrade_rx.recv() => {
-                                info!("{INNER_NAME}: upgraded socket ready, holding for SAFE_TO_CLOSE");
-                                upgraded = Some(sock);
-                            }
-                            Some(_) = switch_rx.recv() => {
-                                match upgraded.take() {
-                                    Some(sock) => {
-                                        // Flush remaining bytes from the duplex.
-                                        // InboundRequest writes SAFE_TO_CLOSE before it
-                                        // signals the switch, so they are already there:
-                                        // stop at the first read that would wait.
-                                        loop {
-                                            let mut buf = [0u8; 8192];
-                                            match ours.read(&mut buf).now_or_never() {
-                                                Some(Ok(n)) if n > 0 => pending.extend_from_slice(&buf[..n]),
-                                                _ => break,
-                                            }
-                                        }
-                                        while pending.len() >= 4 {
-                                            let len = u32::from_be_bytes([
-                                                pending[0], pending[1], pending[2], pending[3],
-                                            ]) as usize;
-                                            if pending.len() < 4 + len {
-                                                break;
-                                            }
-                                            let mut out = Vec::with_capacity(3 + 4 + len);
-                                            out.extend_from_slice(&[0xfc, 0x9f, 0x5e]);
-                                            out.extend_from_slice(&pending[..4 + len]);
-                                            pending.drain(..4 + len);
-                                            frame_weave(&out, packet_size(), &pump_tx_counter, &pump_send_pkt);
-                                        }
-
-                                        // Close the multiplex service channel. It is a
-                                        // Weave message like any other, so it goes out
-                                        // framed; it used to be sent bare, its first byte
-                                        // read as a Weave header.
-                                        let disconnect = [
-                                            0x00, 0x00, 0x00, 0x08, 0x02, 0x1a, 0x05, 0x0a, 0x03, 0xfc, 0x9f, 0x5e,
-                                        ];
-                                        frame_weave(&disconnect, packet_size(), &pump_tx_counter, &pump_send_pkt);
-
-                                        // Wait for queued packets to drain. The 3s bound
-                                        // is a safety net only; it never picks another
-                                        // course.
-                                        if tokio::time::timeout(Duration::from_secs(3), pump_outstanding.drained())
-                                            .await
-                                            .is_err()
-                                        {
-                                            debug!(
-                                                "{INNER_NAME}: {} packet(s) still queued after 3s",
-                                                pump_outstanding.count()
-                                            );
-                                        }
-
-                                        splice_upgraded(sock, &mut ours).await;
+                            Some(sock) = &mut upgrade => {
+                                // Flush remaining bytes from the duplex.
+                                // InboundRequest writes SAFE_TO_CLOSE before it
+                                // signals the switch, so they are already there:
+                                // stop at the first read that would wait.
+                                loop {
+                                    let mut buf = [0u8; 8192];
+                                    match ours.read(&mut buf).now_or_never() {
+                                        Some(Ok(n)) if n > 0 => pending.extend_from_slice(&buf[..n]),
+                                        _ => break,
+                                    }
+                                }
+                                while pending.len() >= 4 {
+                                    let len = u32::from_be_bytes([
+                                        pending[0], pending[1], pending[2], pending[3],
+                                    ]) as usize;
+                                    if pending.len() < 4 + len {
                                         break;
                                     }
-                                    None => warn!("{INNER_NAME}: asked to switch but no upgraded socket arrived"),
+                                    let mut out = Vec::with_capacity(3 + 4 + len);
+                                    out.extend_from_slice(&[0xfc, 0x9f, 0x5e]);
+                                    out.extend_from_slice(&pending[..4 + len]);
+                                    pending.drain(..4 + len);
+                                    frame_weave(&out, packet_size(), &pump_tx_counter, &pump_send_pkt);
                                 }
+
+                                // Close the multiplex service channel. It is a
+                                // Weave message like any other, so it goes out
+                                // framed; it used to be sent bare, its first byte
+                                // read as a Weave header.
+                                let disconnect = [
+                                    0x00, 0x00, 0x00, 0x08, 0x02, 0x1a, 0x05, 0x0a, 0x03, 0xfc, 0x9f, 0x5e,
+                                ];
+                                frame_weave(&disconnect, packet_size(), &pump_tx_counter, &pump_send_pkt);
+
+                                // Wait for queued packets to drain. The 3s bound
+                                // is a safety net only; it never picks another
+                                // course.
+                                if tokio::time::timeout(Duration::from_secs(3), pump_outstanding.drained())
+                                    .await
+                                    .is_err()
+                                {
+                                    debug!(
+                                        "{INNER_NAME}: {} packet(s) still queued after 3s",
+                                        pump_outstanding.count()
+                                    );
+                                }
+
+                                splice_upgraded(sock, &mut ours).await;
+                                break;
                             }
                             _ = down_rx.recv() => {
                                 warn!("{INNER_NAME}: BLE link dropped, tearing bridge down");
@@ -766,6 +708,21 @@ impl BleReceiverAdvertiser {
                     drop(on_air);
                     drop(app_handle);
                     break;
+                }
+                Ok(()) = names.changed() => {
+                    let updated = *names.borrow_and_update();
+                    if endpoint_id != updated {
+                        endpoint_id = updated;
+                        name = crate::utils::device_name();
+                        // Keep the open GATT and L2CAP sessions. Only replace the
+                        // adverts and the data served to the next reader.
+                        on_air.clear();
+                        offer = Offer::new(&endpoint_id, self.device_type, &name, psm);
+                        if let Ok(mut slot) = served.lock() {
+                            slot.clone_from(&offer.plain_advertisement);
+                        }
+                        resume_failed = false;
+                    }
                 }
                 Ok(()) = visibility.changed() => resume_failed = false,
                 Ok(()) = sends.changed() => resume_failed = false,
@@ -825,6 +782,16 @@ pub(super) async fn claim_session(
     }
 }
 
+/// The socket and the phone's permission to switch arrive on separate
+/// tasks. Keep both across select iterations, whichever one arrives first.
+pub(super) async fn ready_upgrade(
+    mut sockets: mpsc::UnboundedReceiver<tokio::net::TcpStream>,
+    mut switches: mpsc::UnboundedReceiver<()>,
+) -> Option<tokio::net::TcpStream> {
+    switches.recv().await?;
+    sockets.recv().await
+}
+
 /// Run the Nearby session arriving on `theirs` until it ends. The other end of
 /// the duplex is a pump that puts the frames on whichever BLE transport the
 /// phone chose, and takes the upgraded socket when there is one.
@@ -873,7 +840,7 @@ pub(super) async fn splice_upgraded(
     mut sock: tokio::net::TcpStream,
     ours: &mut tokio::io::DuplexStream,
 ) {
-    info!("{INNER_NAME}: prior channel released, switching to upgraded socket");
+    info!(target: "rqs_lib::transport", "Quick Share switched from Bluetooth to LAN");
 
     // There used to be a 45s limit on the phone's first byte here, from when
     // it finished the upgrade handshake and then sent nothing. That was the
@@ -923,6 +890,63 @@ struct Offer {
     /// The header that names no channel, and the advertisement it points at.
     plain_header: Advertisement,
     plain_advertisement: Vec<u8>,
+}
+
+impl Offer {
+    fn new(endpoint_id: &[u8; 4], device_type: u8, name: &str, psm: Option<u16>) -> Self {
+        let with_channel = |channel| {
+            ble_receiver::build_full_receiver_advertisement(endpoint_id, device_type, name, channel)
+        };
+        let plain_advertisement = with_channel(None);
+        let plain_header = ble_receiver::build_advertisement_header(&plain_advertisement, None);
+        let full_advertisement = match psm {
+            Some(psm) => with_channel(Some(psm)),
+            None => plain_advertisement.clone(),
+        };
+        // --- Advertise connectable 0xFEF3 service ---
+        // A legacy BLE advertising packet is capped at 31 bytes total: Flags
+        // (3 B) + the 0xFEF3 Service UUID (4 B) + the header as 0xFEF3 service
+        // data (4 + 17 B) = 28 B. Anything over 31 would make BlueZ switch to
+        // Bluetooth 5 Extended Advertising, which Android's legacy scanner
+        // cannot see. The header is what tells the phone's scan that there is a
+        // NearbySharing advertisement to read; with the bare UUID alone the
+        // phone almost never connects. It then reads the full advertisement
+        // (name + endpoint) over GATT slot 0.
+        let header_only = |header: Vec<u8>| Advertisement {
+            advertisement_type: bluer::adv::Type::Peripheral,
+            service_uuids: vec![COPRESENCE_SERVICE_UUID].into_iter().collect(),
+            service_data: [(COPRESENCE_SERVICE_UUID, header)].into_iter().collect(),
+            discoverable: Some(true),
+            min_interval: Some(ADV_MIN_INTERVAL),
+            max_interval: Some(ADV_MAX_INTERVAL),
+            ..Default::default()
+        };
+        // With a channel on offer the full advertisement goes on the air too,
+        // in a second, extended advertisement, as a phone's own does. A phone
+        // that sees it needs no connection to list us, and goes on listing us.
+        Self {
+            with_channel: psm.map(|psm| ChannelOffer {
+                broadcast: Advertisement {
+                    advertisement_type: bluer::adv::Type::Peripheral,
+                    service_data: [(COPRESENCE_SERVICE_UUID, full_advertisement.clone())]
+                        .into_iter()
+                        .collect(),
+                    discoverable: Some(true),
+                    secondary_channel: Some(SecondaryChannel::OneM),
+                    min_interval: Some(ADV_MIN_INTERVAL),
+                    max_interval: Some(ADV_MAX_INTERVAL),
+                    ..Default::default()
+                },
+                header: header_only(ble_receiver::build_advertisement_header(
+                    &full_advertisement,
+                    Some(psm),
+                )),
+                advertisement: full_advertisement.clone(),
+            }),
+            plain_header: header_only(plain_header),
+            plain_advertisement,
+        }
+    }
 }
 
 /// The three things that name the channel, which go together or not at all.
@@ -1002,5 +1026,67 @@ fn frame_weave(
 ) {
     for pkt in ble_receiver::weave_packets(bytes, packet_size, tx_counter) {
         send_pkt(pkt);
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn switch_and_socket_can_arrive_in_either_order() {
+        for switch_first in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let addr = socket.local_addr().unwrap();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (release, switches) = mpsc::unbounded_channel();
+            let ready = ready_upgrade(rx, switches);
+            tokio::pin!(ready);
+            if switch_first {
+                release.send(()).unwrap();
+                assert!(ready.as_mut().now_or_never().is_none());
+                tx.send(socket).unwrap();
+            } else {
+                tx.send(socket).unwrap();
+                assert!(ready.as_mut().now_or_never().is_none());
+                release.send(()).unwrap();
+            }
+            assert_eq!(
+                ready.now_or_never().unwrap().unwrap().local_addr().unwrap(),
+                addr
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn rename_rebuilds_both_headers_and_the_served_records() {
+        let old = Offer::new(b"abcd", 3, "Old", Some(129));
+        let new = Offer::new(b"abcd", 3, "New", Some(129));
+        assert_ne!(old.plain_header.service_data, new.plain_header.service_data);
+        let name = |record: &[u8]| {
+            ble_receiver::parse_peer_advertisement(record)
+                .unwrap()
+                .name
+                .unwrap()
+        };
+        assert_eq!(name(&old.plain_advertisement), "Old");
+        assert_eq!(name(&new.plain_advertisement), "New");
+        let old = old.with_channel.unwrap();
+        let new = new.with_channel.unwrap();
+        assert_ne!(old.header.service_data, new.header.service_data);
+        assert_eq!(
+            new.broadcast.service_data[&COPRESENCE_SERVICE_UUID],
+            new.advertisement
+        );
+        assert_eq!(name(&old.advertisement), "Old");
+        assert_eq!(name(&new.advertisement), "New");
     }
 }
