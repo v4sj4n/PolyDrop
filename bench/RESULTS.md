@@ -36,3 +36,11 @@ No phone has been tested yet.
 ## Decision
 
 Build on the fork, contribute to it, adopt MultiDrop, or stop:
+
+## AirDrop on Aurora
+
+On 2026-12-24 the 16-inch M4 Pro (`apple,j616s`) reported BCM4388 (`14e4:4434`), `brcmfmac` with `awdl=1`, kernel `7.3.0-1-99-ARCH` and `omdrop-awdl 0.10.7-2`.
+
+* The helper created `awdl0`. The initial probe and both probes after each of three retries reported zero completions. The helper exited with code 3. The interface had no carrier or link-local IPv6 address. Ordinary Wi-Fi stayed connected.
+* A short retry through PolyDrop was cancelled during startup. The helper reported hidden afterwards. Across both tests the interface recorded 180 dropped packets, zero transmitted packets and zero carrier rises. These symptoms match the [Aurora carrier issue](https://github.com/aurora-silicon/linux/pull/8039).
+* The local IPv6 test exercised Owly discovery, a rename, decline, acceptance, TLS upload and collision handling. Sending to and receiving from an iPhone remain unverified. Repeat [milestone 1b](../docs/designs/project-polydrop.md#milestone-1b-test-steps) on a kernel that brings up the link.
