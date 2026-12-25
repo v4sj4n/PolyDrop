@@ -85,6 +85,8 @@ mod utils;
 
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use hdl::bluez_experimental;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use hdl::{own_network, reachable_over_bluetooth, worth_a_direct_link};
 pub use hdl::{EndpointInfo, OutboundPayload, State, TextPayloadType, Visibility};
 pub use manager::SendInfo;
 pub use utils::{device_name, truncate_device_name, DeviceType, PartFile, MAX_DEVICE_NAME_LEN};

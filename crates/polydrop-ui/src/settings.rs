@@ -130,7 +130,7 @@ impl Window {
                             .color(cx.theme().accent_foreground)
                             .checked(self.state.quick_share_enabled)
                             .on_change(cx.listener(|this, on: &bool, _, cx| this.act(Action::SetQuickShare(*on), cx)))))
-                    .child(note("Exchange files with Android phones on the same Wi-Fi. Turning it off hides this computer and stops running Quick Share transfers.".into())),
+                    .child(note("Exchange files with Android phones on the same Wi-Fi. A large file to a phone on 2.4 GHz goes over the phone’s own Wi-Fi: this computer joins it for about 10 seconds, then returns to its network. Some phones protect the file there with that Wi-Fi’s password only. Turning Quick Share off hides this computer and stops its transfers.".into())),
             )
             .child(
                 v_flex().gap_2()

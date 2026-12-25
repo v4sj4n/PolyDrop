@@ -65,6 +65,14 @@ const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 /// later send to that peer. Phones hang up within a second of the last byte.
 const PEER_HANG_UP_GRACE: Duration = Duration::from_secs(15);
 
+/// How long the peer has to offer its hotspot once a file is on its way over
+/// BLE. It says nothing when it will not.
+#[cfg(all(
+    feature = "experimental",
+    any(target_os = "windows", target_os = "linux")
+))]
+const HOTSPOT_OFFER_BOUND: Duration = Duration::from_secs(20);
+
 /// Whether to pursue the send-side WiFi upgrade: joining the hotspot the phone
 /// brings up when we are sending to it and its WiFi is off.
 ///
@@ -80,11 +88,17 @@ const PEER_HANG_UP_GRACE: Duration = Duration::from_secs(15);
 /// False where the upgrade is not implemented, so the medium list stays honest:
 /// only a build that can actually join a hotspot announces that it can.
 fn send_wifi_upgrade_enabled() -> bool {
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     {
         std::env::var_os("RQS_NO_SEND_WIFI_UPGRADE").is_none()
     }
-    #[cfg(not(all(feature = "experimental", target_os = "windows")))]
+    #[cfg(not(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    )))]
     {
         false
     }
@@ -99,7 +113,10 @@ fn send_wifi_upgrade_enabled() -> bool {
 /// Returns `Ok` only when the peer acknowledged the introduction and the socket
 /// was accepted by the transport. Any earlier failure returns `Err`, leaving
 /// `join_ready` false so the caller stays on BLE.
-#[cfg(all(feature = "experimental", target_os = "windows"))]
+#[cfg(all(
+    feature = "experimental",
+    any(target_os = "windows", target_os = "linux")
+))]
 async fn introduce_over_upgraded_socket(
     mut socket: tokio::net::TcpStream,
     endpoint_id: String,
@@ -112,6 +129,7 @@ async fn introduce_over_upgraded_socket(
     use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    crate::manager::tune_for_sending(&socket)?;
     let intro = location_nearby_connections::OfflineFrame {
         version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
         v1: Some(location_nearby_connections::V1Frame {
@@ -192,6 +210,15 @@ pub enum OutboundPayload {
     Text(String),
 }
 
+/// The mediums we tell the peer it may move the transfer onto.
+#[derive(Debug, Clone, Copy)]
+pub struct UpgradeOver {
+    /// Its own access point, which we join.
+    pub hotspot: bool,
+    /// The network both are on already.
+    pub lan: bool,
+}
+
 /// Generic over the transport so the handshake can be driven by a test over an
 /// in-memory duplex pair, not just a real socket. In production `S` is always
 /// `tokio::net::TcpStream`.
@@ -219,26 +246,46 @@ pub struct OutboundRequest<S> {
     /// and the signal that the old channel has been released. Set by the BLE
     /// send path, which is the only transport that can adopt an upgraded socket
     /// and the only one slow enough to need to.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     upgrade_tx: Option<tokio::sync::mpsc::UnboundedSender<tokio::net::TcpStream>>,
     /// Carries how many bytes we have written to the transport, so it can
     /// send all of them over the old channel before moving to the new one.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     switch_tx: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    /// What the connection request and `send_supported_mediums` name.
+    upgrade_over: UpgradeOver,
     /// Bytes written to the transport so far, length prefixes included.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     written: u64,
     /// Fired by the transport once the upgraded socket is spliced in. Payload
     /// must not be written between requesting the switch and this.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     switched: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Set once the stream has moved onto an upgraded (WiFi) socket, so the
     /// send loop stops waiting for one and proceeds.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     upgraded: bool,
     /// Whether the peer's upgrade offer allows running the upgraded channel
     /// without encryption (`supports_disabling_encryption`).
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     upgrade_unencrypted: bool,
     /// Frames go out and come in as plain `OfflineFrame`s, without the
     /// UKEY2 encryption around them.
@@ -258,28 +305,57 @@ pub struct OutboundRequest<S> {
     /// point at which LAST_WRITE_TO_PRIOR_CHANNEL should go out. An *event*, not
     /// a deadline: it fires whenever the (variable-length) WiFi association
     /// finishes, and the send loop keeps streaming over BLE until it does.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     join_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether an upgrade attempt is already running, so a repeated offer (or a
     /// per-file nudge) doesn't start a second one. Covers both upgrade kinds:
     /// joining the peer's AP (WIFI_HOTSPOT) and a direct LAN connect
     /// (WIFI_LAN).
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     join_started: bool,
+    /// Set by the join task when the peer's AP could not be used, so the send
+    /// loop can ask for the shared network instead.
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    join_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The peer's AP, once the WIFI_HOTSPOT join has actually associated to it;
     /// written by the join task. Cleanup disconnects exactly this. It used to be
     /// a flag set when the join *started*, so a transfer that never joined
     /// anything still disconnected the PC's WiFi. The WIFI_LAN path never sets
     /// it: it opens a second TCP socket over the existing route.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     joined_ap: std::sync::Arc<std::sync::Mutex<Option<crate::hdl::JoinedAp>>>,
     /// Stops the upgrade task when the transfer ends, including the join's own
     /// thread, which aborting the task never reached.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     join_cancel: tokio_util::sync::CancellationToken,
+    /// Fired when the receiver accepts. The computer does not leave its own
+    /// network before that: a declined send must not cost the user anything.
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    accepted: tokio_util::sync::CancellationToken,
     /// The background upgrade task, so cleanup can wait for it to stop - it has
     /// to have recorded what it joined before cleanup can undo it.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     join_handle: Option<tokio::task::JoinHandle<()>>,
     /// How much file data goes into one payload chunk.
     ///
@@ -335,28 +411,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
             payload,
             qr_key: None,
             auth_key: None,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            upgrade_over: UpgradeOver {
+                hotspot: false,
+                lan: true,
+            },
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             upgrade_tx: None,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             switch_tx: None,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             written: 0,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             switched: None,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             upgraded: false,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             upgrade_unencrypted: false,
             unencrypted: false,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             join_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             joined_ap: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             join_cancel: tokio_util::sync::CancellationToken::new(),
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            accepted: tokio_util::sync::CancellationToken::new(),
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             join_started: false,
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            join_failed: Default::default(),
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             join_handle: None,
             chunk_size: 512 * 1024,
             hang_up_deadline: None,
@@ -365,13 +488,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
 
     /// Let this request upgrade off a slow transport. Only the BLE send path
     /// can adopt an upgraded socket.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     pub fn set_upgrade_sinks(
         &mut self,
         upgrade_tx: tokio::sync::mpsc::UnboundedSender<tokio::net::TcpStream>,
         switch_tx: tokio::sync::mpsc::UnboundedSender<u64>,
         switched: std::sync::Arc<tokio::sync::Notify>,
+        over: UpgradeOver,
     ) {
+        if send_wifi_upgrade_enabled() {
+            self.upgrade_over = over;
+        }
         self.upgrade_tx = Some(upgrade_tx);
         self.switch_tx = Some(switch_tx);
         self.switched = Some(switched);
@@ -397,7 +527,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         // hang-up comes back as one); only now is it safe to drop the WiFi link
         // it may be running over. A send the peer never confirmed ends as
         // Disconnected and must not leave us on its hotspot either.
-        #[cfg(all(feature = "experimental", target_os = "windows"))]
+        #[cfg(all(
+            feature = "experimental",
+            any(target_os = "windows", target_os = "linux")
+        ))]
         if r.is_err() {
             self.cleanup_upgrade().await;
         }
@@ -498,7 +631,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         )
         .await;
         self.disconnection().await?;
-        #[cfg(all(feature = "experimental", target_os = "windows"))]
+        #[cfg(all(
+            feature = "experimental",
+            any(target_os = "windows", target_os = "linux")
+        ))]
         self.cleanup_upgrade().await;
         Err(anyhow!(crate::errors::AppError::NotAnError))
     }
@@ -555,7 +691,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
     /// Cancel is watched too: this wait can last as long as the peer takes to
     /// release the old channel, and the Cancel button used to do nothing for
     /// all of it.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     async fn await_next_frame(&mut self) -> Result<(), anyhow::Error> {
         loop {
             // Both branches are channel receives, so both are cancel-safe.
@@ -673,6 +812,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         Ok(())
     }
 
+    fn medium_metadata(&self) -> location_nearby_connections::MediumMetadata {
+        location_nearby_connections::MediumMetadata {
+            supports_5_ghz: Some(true),
+            supports_6_ghz: Some(true),
+            // Which end of each direct link we can be: the one that joins the
+            // network the peer opens.
+            medium_role: self.upgrade_over.hotspot.then_some(
+                location_nearby_connections::MediumRole {
+                    support_wifi_direct_group_client: Some(true),
+                    support_wifi_hotspot_client: Some(true),
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        }
+    }
+
     pub async fn send_connection_request(&mut self) -> Result<(), anyhow::Error> {
         let request = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -702,11 +858,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                     // Only claim WIFI_HOTSPOT when the send-side upgrade is
                     // enabled - otherwise we would invite the phone to negotiate
                     // a medium we then ignore, leaving it retrying.
-                    mediums: if self.chunk_size < 512 * 1024 && send_wifi_upgrade_enabled() {
-                        vec![Medium::WifiHotspot.into(), Medium::WifiLan.into()]
-                    } else {
-                        vec![Medium::WifiLan.into()]
-                    },
+                    mediums: [
+                        (self.upgrade_over.hotspot, Medium::WifiHotspot),
+                        (self.upgrade_over.lan, Medium::WifiLan),
+                    ]
+                    .into_iter()
+                    .filter_map(|(on, medium)| on.then_some(medium.into()))
+                    .collect(),
                     // Advertise 5GHz so the peer hosts its upgrade AP there.
                     //
                     // We sent no medium_metadata at all, so the phone assumed we
@@ -716,11 +874,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                     // hotspot crawled at 2-5 MB/s while WiFi-LAN over a 5GHz
                     // router 100ft away was far faster. Telling it we do 5GHz
                     // should let it pick the fast band.
-                    medium_metadata: Some(location_nearby_connections::MediumMetadata {
-                        supports_5_ghz: Some(true),
-                        supports_6_ghz: Some(true),
-                        ..Default::default()
-                    }),
+                    medium_metadata: Some(self.medium_metadata()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1046,7 +1200,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 // wins: if the upgrade lands we switch; if the file finishes
                 // first, cleanup_upgrade stops it - no size threshold, the
                 // events decide.
-                #[cfg(all(feature = "experimental", target_os = "windows"))]
+                #[cfg(all(feature = "experimental", any(target_os = "windows", target_os = "linux")))]
                 if let Some(info) = v1_frame
                     .bandwidth_upgrade_negotiation
                     .as_ref()
@@ -1081,7 +1235,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 // us to release it before using the new socket. Same exchange as
                 // the receive path, because hosting the medium puts us in the
                 // same role regardless of who is sending the file.
-                #[cfg(all(feature = "experimental", target_os = "windows"))]
+                #[cfg(all(
+                    feature = "experimental",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
                 {
                     let is_last_write = v1_frame
                         .bandwidth_upgrade_negotiation
@@ -1459,6 +1616,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
 
         self.send_encrypted_frame(&introduction).await?;
 
+        // Ask for the faster medium while the user on the other side is still
+        // deciding. The phone brings its hotspot up, and we find it, in time
+        // that would otherwise be spent sending over Bluetooth.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        if self.upgrade_tx.is_some()
+            && send_wifi_upgrade_enabled()
+            && self.state.outbound_text.is_none()
+        {
+            self.send_supported_mediums().await?;
+            self.send_upgrade_path_request().await?;
+        }
+
         Ok(())
     }
 
@@ -1475,6 +1644,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         match v1_frame.connection_response.as_ref().unwrap().status() {
             sharing_nearby::connection_response_frame::Status::Accept => {
                 info!("State is now State::SendingFiles");
+                #[cfg(all(
+                    feature = "experimental",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
+                self.accepted.cancel();
                 self.update_state(
                     |e| {
                         e.state = State::SendingFiles;
@@ -1517,6 +1691,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 // goes over WiFi - whenever that happens, however long it took.
                 // The send-side WiFi upgrade (join the phone's hotspot) rides
                 // along with it, on by default - see send_wifi_upgrade_enabled.
+                // On Linux this went out with the introduction.
                 #[cfg(all(feature = "experimental", target_os = "windows"))]
                 if self.upgrade_tx.is_some() && send_wifi_upgrade_enabled() {
                     info!("Requesting a bandwidth upgrade; streaming over BLE meanwhile");
@@ -1533,6 +1708,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 // over WiFi (ping to the AP was clean) needed exactly this.
                 let mut tp_bytes: u64 = 0;
                 let mut tp_last = std::time::Instant::now();
+                #[cfg(all(
+                    feature = "experimental",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
+                let offer_due = tokio::time::Instant::now() + HOTSPOT_OFFER_BOUND;
                 // Loop through all files
                 loop {
                     let current = match ids_iter.next() {
@@ -1568,7 +1748,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                     // Never after we've switched (`!self.upgraded`) - a
                     // negotiation frame in the encrypted payload stream wedges the
                     // peer.
-                    #[cfg(all(feature = "experimental", target_os = "windows"))]
+                    #[cfg(all(
+                        feature = "experimental",
+                        any(target_os = "windows", target_os = "linux")
+                    ))]
                     if self.chunk_size < 512 * 1024
                         && !self.upgraded
                         && !self.join_started
@@ -1613,12 +1796,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                         // of the introduction in every capture, and if it never
                         // does, its own transfer timeout ends the session with a
                         // real error rather than this side inventing one.
-                        #[cfg(all(feature = "experimental", target_os = "windows"))]
+                        #[cfg(all(
+                            feature = "experimental",
+                            any(target_os = "windows", target_os = "linux")
+                        ))]
                         while self.join_ready.load(std::sync::atomic::Ordering::Relaxed)
                             && !self.upgraded
                             && self.switch_tx.is_some()
                         {
                             self.await_next_frame().await?;
+                        }
+
+                        #[cfg(all(
+                            feature = "experimental",
+                            any(target_os = "windows", target_os = "linux")
+                        ))]
+                        if self.upgrade_over.hotspot
+                            && !self.upgraded
+                            && (self.join_failed.load(std::sync::atomic::Ordering::Relaxed)
+                                || !self.join_started && tokio::time::Instant::now() > offer_due)
+                        {
+                            if !self.upgrade_over.lan {
+                                // The peer is reachable without Bluetooth, and
+                                // it does not move back onto the shared network
+                                // within a session that was to have a hotspot.
+                                self.disconnection().await?;
+                                return Err(anyhow!(crate::errors::AppError::NoDirectLink));
+                            }
+                            self.ask_for_the_shared_network().await?;
                         }
 
                         let tp_elapsed = tp_last.elapsed();
@@ -2131,7 +2336,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
     /// This path associates the WiFi adapter to the peer's AP, and records it in
     /// `joined_ap` once it has: cleanup will disconnect it afterwards. The
     /// WIFI_LAN sibling (`spawn_lan_upgrade`) does not.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     fn spawn_join(
         &mut self,
         creds: crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::WifiHotspotCredentials,
@@ -2155,24 +2363,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         };
         self.join_started = true;
         let gateway = creds.gateway().to_string();
+        let mhz = u32::try_from(creds.frequency()).ok();
         let endpoint_id = String::from_utf8_lossy(&self.endpoint_id).to_string();
         let unencrypted = self.upgrade_unencrypted;
         let ready = self.join_ready.clone();
+        let failed = self.join_failed.clone();
         let joined_ap = self.joined_ap.clone();
         let cancel = self.join_cancel.clone();
+        let accepted = self.accepted.clone();
 
         self.join_handle = Some(tokio::spawn(async move {
             info!("Bandwidth upgrade: joining the peer's network {ssid} (background)");
             // Not raced against `cancel`: the join watches it itself and ends
             // promptly, and it must get to record a network it did join, or
             // nothing would ever leave it.
-            match crate::hdl::join(&ssid, &password, cancel.clone()).await {
+            match crate::hdl::join(&ssid, &password, mhz, accepted, cancel.clone()).await {
                 Ok(joined) => match joined_ap.lock() {
                     Ok(mut slot) => *slot = Some(joined),
                     Err(e) => warn!("Bandwidth upgrade: could not record the join: {e}"),
                 },
                 Err(e) => {
                     warn!("Bandwidth upgrade: join failed, staying on BLE: {e}");
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     return;
                 }
             }
@@ -2205,7 +2417,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                     // Signal the main loop to send LAST_WRITE and complete the
                     // switch. Only on success - a failed join leaves us on BLE.
                     Ok(()) => ready.store(true, std::sync::atomic::Ordering::Relaxed),
-                    Err(e) => warn!("Bandwidth upgrade: join failed, staying on BLE: {e}"),
+                    Err(e) => {
+                        warn!("Bandwidth upgrade: join failed, staying on BLE: {e}");
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 },
                 _ = cancel.cancelled() => {
                     info!("Bandwidth upgrade: the transfer ended before the upgrade did");
@@ -2228,7 +2443,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
     /// `join_ready`, and the switch the main loop drives off it - is identical to
     /// the hotspot path, because the bandwidth-upgrade protocol is the same
     /// regardless of which medium carries it.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     fn spawn_lan_upgrade(&mut self, ip: std::net::Ipv4Addr, port: u16) {
         if self.join_started {
             return;
@@ -2278,7 +2496,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
     /// had just connected - instead of joining the phone's network after the
     /// transfer is over. Only then is the adapter disconnected, and only from
     /// the network it joined.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     pub async fn cleanup_upgrade(&mut self) {
         self.join_cancel.cancel();
         // Wait rather than abort: the task must have recorded what it joined.
@@ -2300,11 +2521,35 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         }
     }
 
+    /// Give up on the peer's hotspot and ask to move onto the network both
+    /// sides are on, if there is one. Without this a large file that started
+    /// over BLE for the hotspot's sake would crawl to its end there.
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    async fn ask_for_the_shared_network(&mut self) -> Result<(), anyhow::Error> {
+        info!("Bandwidth upgrade: no hotspot; asking for the shared network");
+        self.cleanup_upgrade().await;
+        self.join_cancel = tokio_util::sync::CancellationToken::new();
+        self.join_failed = Default::default();
+        self.join_started = false;
+        self.upgrade_over = UpgradeOver {
+            hotspot: false,
+            lan: true,
+        };
+        self.send_supported_mediums().await?;
+        self.send_upgrade_path_request().await
+    }
+
     /// Move the stream onto the upgraded socket.
     ///
     /// Called when the peer answers SAFE_TO_CLOSE_PRIOR_CHANNEL - the point at
     /// which both sides have agreed the old channel is drained.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     async fn switch_to_upgraded_medium(&mut self) -> Result<(), anyhow::Error> {
         // Register for the confirmation *before* asking, so the splice cannot
         // complete in the gap and leave us waiting for a signal already sent.
@@ -2383,11 +2628,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         use crate::location_nearby_connections::bandwidth_upgrade_retry_frame::Medium;
         use crate::location_nearby_connections::BandwidthUpgradeRetryFrame;
 
-        let mediums = if self.chunk_size < 512 * 1024 {
-            vec![Medium::WifiHotspot.into(), Medium::WifiLan.into()]
-        } else {
-            vec![Medium::WifiLan.into()]
-        };
+        let mediums = [
+            (self.upgrade_over.hotspot, Medium::WifiHotspot),
+            (self.upgrade_over.lan, Medium::WifiLan),
+        ]
+        .into_iter()
+        .filter_map(|(on, medium)| on.then_some(medium.into()))
+        .collect();
 
         let frame = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -2409,7 +2656,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
 
     /// Tell the peer the prior (BLE) channel may be closed. The last thing that
     /// goes over it.
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     async fn send_safe_to_close_prior_channel(&mut self) -> Result<(), anyhow::Error> {
         use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
         use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
@@ -2433,10 +2683,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         Ok(())
     }
 
-    #[cfg(all(feature = "experimental", target_os = "windows"))]
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
     async fn send_upgrade_path_request(&mut self) -> Result<(), anyhow::Error> {
         use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+        use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::{
+            Medium, UpgradePathRequest,
+        };
+        use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo;
         use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
+
+        // Naming the medium and our end of it is what gets an answer while the
+        // user on the other side is still deciding.
+        let mediums: Vec<i32> = [
+            (self.upgrade_over.hotspot, Medium::WifiHotspot),
+            (self.upgrade_over.lan, Medium::WifiLan),
+        ]
+        .into_iter()
+        .filter_map(|(on, medium)| on.then_some(medium.into()))
+        .collect();
 
         let frame = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -2447,6 +2714,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 ),
                 bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
                     event_type: Some(EventType::UpgradePathRequest.into()),
+                    upgrade_path_info: Some(UpgradePathInfo {
+                        medium: mediums.first().copied(),
+                        upgrade_path_request: Some(UpgradePathRequest {
+                            mediums,
+                            medium_meta_data: Some(self.medium_metadata()),
+                        }),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2503,7 +2778,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
 
         self.socket.write_all(&prefixed_length).await?;
         self.socket.flush().await?;
-        #[cfg(all(feature = "experimental", target_os = "windows"))]
+        #[cfg(all(
+            feature = "experimental",
+            any(target_os = "windows", target_os = "linux")
+        ))]
         {
             self.written += prefixed_length.len() as u64;
         }
@@ -2575,7 +2853,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
     }
 }
 
-#[cfg(all(test, feature = "experimental", target_os = "windows"))]
+#[cfg(all(
+    test,
+    feature = "experimental",
+    any(target_os = "windows", target_os = "linux")
+))]
 mod tests {
     use super::*;
     use crate::utils::DeviceType;

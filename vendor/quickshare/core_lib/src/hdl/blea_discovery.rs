@@ -60,43 +60,47 @@ static NAME_ADDRESSES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<
 /// Linux only, because only there does the send path open that channel - see
 /// `blea_l2cap`.
 #[cfg(target_os = "linux")]
-static PEER_PSMS: std::sync::Mutex<PeerPsms> = std::sync::Mutex::new(PeerPsms::new());
+static PEER_PSMS: std::sync::Mutex<ByName<u16>> = std::sync::Mutex::new(ByName::new());
 
-/// Most channels remembered at once.
+/// The classic Bluetooth address of each listed device, by name.
+#[cfg(target_os = "linux")]
+static PEER_CLASSIC: std::sync::Mutex<ByName<[u8; 6]>> = std::sync::Mutex::new(ByName::new());
+
+/// Most devices remembered at once.
 ///
 /// The names are whatever nearby devices advertise, to anyone and before any
 /// authentication, so one device making names up must not be able to grow the
 /// list without end. Far more than the phones in range of one scan; a real one
 /// pushed out by invented names is sent to over the GATT socket instead.
 #[cfg(target_os = "linux")]
-const MAX_PEER_PSMS: usize = 64;
+const MAX_PEERS: usize = 64;
 
-/// Device names and their channels, oldest first, never more than
-/// `MAX_PEER_PSMS` of them.
+/// Device names and something each of them advertised, oldest first, never more
+/// than `MAX_PEERS` of them.
 #[cfg(target_os = "linux")]
-struct PeerPsms(std::collections::VecDeque<(String, u16)>);
+struct ByName<T>(std::collections::VecDeque<(String, T)>);
 
 #[cfg(target_os = "linux")]
-impl PeerPsms {
+impl<T: Copy> ByName<T> {
     const fn new() -> Self {
         Self(std::collections::VecDeque::new())
     }
 
-    /// Record the channel `name` advertises now, dropping the one recorded
-    /// longest ago when the list is full.
-    fn remember(&mut self, name: String, psm: u16) {
+    /// Record what `name` advertises now, dropping the one recorded longest ago
+    /// when the list is full.
+    fn remember(&mut self, name: String, value: T) {
         self.0.retain(|(known, _)| *known != name);
-        if self.0.len() >= MAX_PEER_PSMS {
+        if self.0.len() >= MAX_PEERS {
             self.0.pop_front();
         }
-        self.0.push_back((name, psm));
+        self.0.push_back((name, value));
     }
 
-    fn get(&self, name: &str) -> Option<u16> {
+    fn get(&self, name: &str) -> Option<T> {
         self.0
             .iter()
             .find(|(known, _)| known == name)
-            .map(|(_, psm)| *psm)
+            .map(|(_, value)| *value)
     }
 
     fn clear(&mut self) {
@@ -109,6 +113,32 @@ impl PeerPsms {
 pub fn discovered_psm(address: &str) -> Option<u16> {
     let name = name_for_address(address)?;
     PEER_PSMS.lock().ok().and_then(|p| p.get(&name))
+}
+
+/// Where the device listed at `address` takes connections over classic
+/// Bluetooth, if it said.
+#[cfg(target_os = "linux")]
+pub fn classic_address(address: &str) -> Option<bluer::Address> {
+    let name = name_for_address(address)?;
+    PEER_CLASSIC.lock().ok()?.get(&name).map(bluer::Address)
+}
+
+/// Remember how the device behind the full advertisement `adv` is reached.
+#[cfg(target_os = "linux")]
+fn remember_classic_address(name: &str, adv: &[u8]) {
+    let address = super::ble_receiver::advertised_classic_address(adv);
+    if let (Some(address), Ok(mut known)) = (address, PEER_CLASSIC.lock()) {
+        known.remember(name.to_owned(), address);
+    }
+}
+
+/// Where to reach the device called `name` over Bluetooth, if it offers more
+/// than the GATT socket, which is too slow here to start anything on.
+#[cfg(target_os = "linux")]
+pub fn fast_bluetooth_address(name: &str) -> Option<String> {
+    let address = NAME_ADDRESSES.lock().ok()?.get(name)?.last().cloned()?;
+    let fast = classic_address(&address).is_some() || discovered_psm(&address).is_some();
+    fast.then_some(address)
 }
 
 /// Record a peripheral under `name`, and repoint every address previously seen
@@ -387,6 +417,8 @@ async fn read_peer_advertisement(
             };
             read += 1;
             if let Some(found) = super::parse_full_advertisement(&value) {
+                #[cfg(target_os = "linux")]
+                remember_classic_address(&found.0, &value);
                 return Some(found);
             }
         }
@@ -481,8 +513,9 @@ pub fn clear_lan_peers() {
         d.clear();
     }
     #[cfg(target_os = "linux")]
-    if let Ok(mut p) = PEER_PSMS.lock() {
-        p.clear();
+    if let (Ok(mut psms), Ok(mut classic)) = (PEER_PSMS.lock(), PEER_CLASSIC.lock()) {
+        psms.clear();
+        classic.clear();
     }
 }
 
@@ -630,6 +663,8 @@ fn list_peer(
     // to reach the same phone. `RQS_LIST_BLE_ON_LAN` lists it anyway, so the
     // BLE-initiated send can be tested with a phone that stays on the LAN.
     if known_on_lan(&name) && std::env::var_os("RQS_LIST_BLE_ON_LAN").is_none() {
+        // A large file may still start over Bluetooth: see `direct_link`.
+        remember_peer(&name, address, peripheral);
         debug!("{INNER_NAME}: {name} is already on the LAN, not listing it over BLE");
         return;
     }
@@ -990,6 +1025,10 @@ impl BleDiscovery {
                         // Full form: the name came with it, so publish straight
                         // away - no connection needed.
                         Some(name) => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(adv) = &advertised {
+                                remember_classic_address(&name, adv);
+                            }
                             // Before it is listed, for the reason the header
                             // path gives above.
                             #[cfg(target_os = "linux")]
@@ -1073,7 +1112,7 @@ impl BleDiscovery {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{PeerPsms, MAX_PEER_PSMS};
+    use super::{ByName, MAX_PEERS};
 
     #[test]
     fn refreshes_lan_only_for_quick_share_and_limits_repeats() {
@@ -1099,18 +1138,18 @@ mod tests {
 
     #[test]
     fn peer_psms_stay_bounded_and_drop_the_oldest() {
-        let mut psms = PeerPsms::new();
-        for n in 0..=MAX_PEER_PSMS {
+        let mut psms = ByName::new();
+        for n in 0..=MAX_PEERS {
             psms.remember(format!("invented {n}"), 0x0080);
         }
-        assert_eq!(psms.0.len(), MAX_PEER_PSMS);
+        assert_eq!(psms.0.len(), MAX_PEERS);
         assert_eq!(psms.get("invented 0"), None);
         assert_eq!(psms.get("invented 1"), Some(0x0080));
     }
 
     #[test]
     fn a_name_seen_again_keeps_one_entry_with_the_new_channel() {
-        let mut psms = PeerPsms::new();
+        let mut psms = ByName::new();
         psms.remember("Pixel".to_string(), 0x0081);
         psms.remember("Pixel".to_string(), 0x0083);
         assert_eq!(psms.0.len(), 1);

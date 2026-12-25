@@ -96,8 +96,7 @@ impl QuickShare {
         let info = SendInfo {
             id: device_id.to_owned(),
             name: device.to_owned(),
-            // The engine names devices on the network by their address.
-            addr: device_id.to_owned(),
+            addr: engine_address(device_id),
             ob: OutboundPayload::Files(paths),
         };
         self.outgoing
@@ -141,7 +140,11 @@ async fn forward_devices(
 ) {
     loop {
         let event = match devices.recv().await {
-            Ok(device) => device_event(device),
+            Ok(device) => {
+                let direct = found_over_bluetooth(&device)
+                    && rqs_lib::reachable_over_bluetooth(&device.id).await;
+                device_event(device, direct)
+            }
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 warn!("Missed {n} device updates");
                 continue;
@@ -157,15 +160,31 @@ async fn forward_devices(
 }
 
 /// The network may also keep devices apart, so this does not blame the phone.
-const BLUETOOTH_ONLY: &str = "Only in Bluetooth range. Connect both devices to the same Wi-Fi.";
+const BLUETOOTH_ONLY: &str = "Found over Bluetooth, but not answering on Wi-Fi yet. Still trying.";
 
-fn device_event(device: EndpointInfo) -> Option<Event> {
+/// The engine names devices on the network by address and port, and the others
+/// by their Bluetooth address.
+fn engine_address(device_id: &str) -> String {
+    match device_id.parse::<std::net::SocketAddr>() {
+        Ok(_) => device_id.to_owned(),
+        Err(_) => format!("ble:{device_id}"),
+    }
+}
+
+fn found_over_bluetooth(device: &EndpointInfo) -> bool {
+    device.ip.as_deref() == Some("ble")
+}
+
+/// `direct`: the device needs no shared network, because this computer can join
+/// its hotspot.
+fn device_event(device: EndpointInfo, direct: bool) -> Option<Event> {
     // The engine reports a device that has gone by leaving out its name.
+    let over_bluetooth = found_over_bluetooth(&device);
     let Some(name) = device.name else {
         return Some(Event::DeviceGone(device.id));
     };
-    // Sending needs a shared network in phase 1. Say so instead of hiding the phone.
-    let problem = (device.ip.as_deref() == Some("ble")).then(|| BLUETOOTH_ONLY.to_owned());
+    // Say why a phone cannot be sent to instead of hiding it.
+    let problem = (over_bluetooth && !direct).then(|| BLUETOOTH_ONLY.to_owned());
     let kind = match device.rtype {
         Some(DeviceType::Phone) => "phone",
         Some(DeviceType::Tablet) => "tablet",
@@ -276,13 +295,23 @@ mod tests {
     #[test]
     fn bluetooth_only_phones_say_what_to_do() {
         assert!(matches!(
-            device_event(found("ble")),
+            device_event(found("ble"), false),
             Some(Event::DeviceFound(d)) if d.problem.as_deref() == Some(BLUETOOTH_ONLY)
         ));
         assert!(matches!(
-            device_event(found("10.0.0.2")),
+            device_event(found("ble"), true),
+            Some(Event::DeviceFound(d)) if d.problem.is_none()
+        ));
+        assert!(matches!(
+            device_event(found("10.0.0.2"), false),
             Some(Event::DeviceFound(d)) if d.kind == "phone" && d.problem.is_none()
         ));
+    }
+
+    #[test]
+    fn a_bluetooth_address_is_marked_as_one() {
+        assert_eq!(engine_address("10.0.0.2:5000"), "10.0.0.2:5000");
+        assert_eq!(engine_address("16:57:DC:A0:5E:40"), "ble:16:57:DC:A0:5E:40");
     }
 
     #[test]
@@ -291,7 +320,10 @@ mod tests {
             name: None,
             ..found("10.0.0.2")
         };
-        assert!(matches!(device_event(gone), Some(Event::DeviceGone(_))));
+        assert!(matches!(
+            device_event(gone, false),
+            Some(Event::DeviceGone(_))
+        ));
     }
 
     #[test]

@@ -840,7 +840,7 @@ pub(super) async fn splice_upgraded(
     mut sock: tokio::net::TcpStream,
     ours: &mut tokio::io::DuplexStream,
 ) {
-    info!(target: "rqs_lib::transport", "Quick Share switched from Bluetooth to LAN");
+    info!(target: "rqs_lib::transport", "Quick Share switched from Bluetooth to Wi-Fi");
 
     // There used to be a 45s limit on the phone's first byte here, from when
     // it finished the upgrade handshake and then sent nothing. That was the

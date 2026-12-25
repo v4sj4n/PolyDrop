@@ -1,10 +1,11 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{SocketAddr, SocketAddrV6};
 
-use mdns_sd::{ServiceDaemon, ServiceEvent};
+use mdns_sd::{ScopedIp, ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::{sleep, timeout, Duration};
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
@@ -12,13 +13,27 @@ use crate::qr::QrSession;
 use crate::utils::{is_not_self_ip, parse_endpoint_info};
 use crate::DeviceType;
 
-/// True for IPv6 link-local addresses (fe80::/10). Connecting to one requires a
-/// scope id identifying the interface, which we don't have here, so such a
-/// candidate can never connect and is skipped rather than waited on.
-/// (`Ipv6Addr::is_unicast_link_local` is still unstable, so check the prefix.)
-fn is_ipv6_link_local(ip: &IpAddr) -> bool {
-    matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
+/// The address to connect to. An IPv6 link-local one (fe80::/10) only works with
+/// the interface it was seen on, so it keeps that, and is skipped without one.
+/// Some phones answer on it while their IPv4 address is unreachable.
+fn candidate(ip: &ScopedIp, port: u16) -> Option<SocketAddr> {
+    match ip {
+        ScopedIp::V6(v6) if (v6.addr().segments()[0] & 0xffc0) == 0xfe80 => {
+            link_local(*v6.addr(), port, v6.scope_id().index)
+        }
+        _ => Some(SocketAddr::new(ip.to_ip_addr(), port)),
+    }
 }
+
+fn link_local(ip: std::net::Ipv6Addr, port: u16, interface: u32) -> Option<SocketAddr> {
+    (interface != 0).then(|| SocketAddrV6::new(ip, port, 0, interface).into())
+}
+
+/// How long one attempt to reach a peer lasts, and the pause before the next.
+/// A phone often sleeps through the first, and mDNS does not resolve an unchanged
+/// service again, so nothing else would bring it back.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
 #[ts(export)]
@@ -63,6 +78,8 @@ impl MDnsDiscovery {
 
     pub async fn run(self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("MDnsDiscovery: service starting");
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        tokio::spawn(crate::hdl::measure_scan());
 
         let service_type = "_FC9F5ED42C8A._tcp.local.";
         let receiver = self.daemon.browse(service_type)?;
@@ -76,7 +93,7 @@ impl MDnsDiscovery {
         // since mDNS re-resolves the same service repeatedly, and holds what is
         // needed to abandon a probe: its generation, so a stale result is
         // recognised, and its abort handle, for a peer removed mid-probe.
-        let (probe_tx, mut probe_rx) = mpsc::channel::<(String, u64, Option<EndpointInfo>)>(32);
+        let (probe_tx, mut probe_rx) = mpsc::channel::<(String, u64, EndpointInfo)>(32);
         let mut probing: HashMap<String, (u64, tokio::task::AbortHandle)> = HashMap::new();
         let mut generation: u64 = 0;
 
@@ -103,15 +120,14 @@ impl MDnsDiscovery {
                                     // rather than a `ServiceInfo`, and its addresses are
                                     // `ScopedIp` (an IPv6 address plus the scope_id of the
                                     // interface it was seen on) instead of bare `IpAddr`.
-                                    // We route by address alone, so flatten to `IpAddr`.
-                                    let mut candidates: Vec<IpAddr> = info
+                                    // Only link-local addresses need the scope_id.
+                                    let mut candidates: Vec<SocketAddr> = info
                                         .get_addresses()
                                         .iter()
-                                        .map(|ip| ip.to_ip_addr())
-                                        .filter(|ip| !is_ipv6_link_local(ip))
+                                        .filter_map(|ip| candidate(ip, port))
                                         .collect();
-                                    candidates.retain(is_not_self_ip);
-                                    candidates.sort_by_key(|ip| u8::from(ip.is_ipv4()));
+                                    candidates.retain(|addr| is_not_self_ip(&addr.ip()));
+                                    candidates.sort_by_key(|addr| u8::from(addr.is_ipv4()));
                                     if candidates.is_empty() {
                                         continue;
                                     }
@@ -143,6 +159,11 @@ impl MDnsDiscovery {
                                         }
                                         (None, None) => continue,
                                     };
+                                    #[cfg(all(feature = "experimental", target_os = "linux"))]
+                                    crate::hdl::note_frequency(
+                                        &dn,
+                                        info.get_property("f").and_then(|f| f.val_str().parse().ok()),
+                                    );
                                     let dt = record.device_type.clone();
                                     let qr_match = scanned.is_some();
 
@@ -151,7 +172,7 @@ impl MDnsDiscovery {
                                     // A cached peer is probed again only when this
                                     // resolve moves it: a new address or port is
                                     // otherwise ignored until ServiceRemoved.
-                                    if !needs_probe(cache.get(&fullname), &candidates, port) {
+                                    if !needs_probe(cache.get(&fullname), &candidates) {
                                         // A new TXT record can rename a reachable peer in place.
                                         if let Some(peer) = cache.get_mut(&fullname).filter(|peer| peer.name.as_ref() != Some(&dn))
                                         {
@@ -162,8 +183,10 @@ impl MDnsDiscovery {
                                         }
                                         continue;
                                     }
-                                    if probing.contains_key(&fullname) {
-                                        continue;
+                                    // A probe runs until the peer answers, so one
+                                    // for an address the peer has left never ends.
+                                    if let Some((_, task)) = probing.remove(&fullname) {
+                                        task.abort();
                                     }
 
                                     generation += 1;
@@ -171,8 +194,8 @@ impl MDnsDiscovery {
                                     let tx = probe_tx.clone();
                                     let probe_name = fullname.clone();
                                     let task = tokio::spawn(async move {
-                                        let ei = Self::probe_candidates(
-                                            &probe_name, candidates, port, &dn, &dt, qr_match,
+                                        let ei = Self::probe_until_reached(
+                                            &probe_name, candidates, &dn, &dt, qr_match,
                                         )
                                         .await;
                                         // The loop is gone only when discovery stops.
@@ -194,6 +217,12 @@ impl MDnsDiscovery {
 
                                     if let Some(id) = should_remove {
                                         info!("ServiceRemoved: Remove a previous service: {}", fullname);
+                                        #[cfg(all(feature = "experimental", target_os = "linux"))]
+                                        if let Some(name) =
+                                            cache.get(&fullname).and_then(|peer| peer.name.as_ref())
+                                        {
+                                            crate::hdl::note_network_address(name, None);
+                                        }
                                         cache.remove(&fullname);
                                         // A renamed peer comes back as a new service at
                                         // the same address, often before the old one
@@ -232,19 +261,13 @@ impl MDnsDiscovery {
                         _ => continue,
                     }
 
-                    // A peer none of whose addresses answered isn't cached, so the
-                    // next resolve for it is probed again - it may just have been
-                    // asleep.
-                    let Some(ei) = ei else {
-                        trace!("MDnsDiscovery: no reachable address for {fullname}");
-                        continue;
-                    };
-
                     // Let BLE discovery know this peer is reachable over the
                     // network, so it doesn't list the same phone twice.
                     #[cfg(feature = "experimental")]
                     if let Some(name) = &ei.name {
                         crate::hdl::note_lan_peer(name);
+                        #[cfg(target_os = "linux")]
+                        crate::hdl::note_network_address(name, Some(&ei.id));
                     }
 
                     info!("ServiceResolved: Resolved a new service: {:?}", ei);
@@ -270,6 +293,11 @@ impl MDnsDiscovery {
             }
         }
 
+        // These would otherwise retry forever.
+        for (_, task) in probing.into_values() {
+            task.abort();
+        }
+
         // Cleanly stop browsing and shut the daemon down so its background
         // thread doesn't keep trying to deliver events to the now-dropped
         // receiver, which floods the log with "sending on a closed channel".
@@ -284,28 +312,53 @@ impl MDnsDiscovery {
         Ok(())
     }
 
+    /// Try `candidates` until one answers. The caller aborts this when the peer
+    /// goes away or discovery stops.
+    async fn probe_until_reached(
+        fullname: &str,
+        candidates: Vec<SocketAddr>,
+        device_name: &str,
+        device_type: &DeviceType,
+        qr_match: bool,
+    ) -> EndpointInfo {
+        let mut reported = false;
+        loop {
+            let probe = Self::probe_candidates(
+                fullname,
+                candidates.clone(),
+                device_name,
+                device_type,
+                qr_match,
+            );
+            if let Ok(Some(ei)) = timeout(PROBE_TIMEOUT, probe).await {
+                return ei;
+            }
+            if !reported {
+                info!("MDnsDiscovery: {fullname} announced itself but does not answer at {candidates:?}, retrying");
+                reported = true;
+            }
+            sleep(PROBE_PAUSE).await;
+        }
+    }
+
     /// Return the first of `candidates` that accepts a connection, as the
     /// `EndpointInfo` the front end can send to, or `None` if none of them does.
     ///
     /// All candidates are tried at once and the first to connect wins; the rest
     /// are abandoned when the task set drops. Trying them in turn needed a
     /// per-address timeout so an unreachable one couldn't stall the reachable
-    /// one behind it. Always run from its own task: when no candidate answers,
-    /// this lasts as long as the OS connect timeout.
+    /// one behind it. When no candidate answers, this can last as long as the OS
+    /// connect timeout.
     async fn probe_candidates(
         fullname: &str,
-        candidates: Vec<IpAddr>,
-        port: u16,
+        candidates: Vec<SocketAddr>,
         device_name: &str,
         device_type: &DeviceType,
         qr_match: bool,
     ) -> Option<EndpointInfo> {
         let mut attempts = tokio::task::JoinSet::new();
-        for ip in candidates {
-            attempts.spawn(async move {
-                let addr = SocketAddr::new(ip, port);
-                TcpStream::connect(addr).await.map(|_| addr)
-            });
+        for addr in candidates {
+            attempts.spawn(async move { TcpStream::connect(addr).await.map(|_| addr) });
         }
 
         while let Some(attempt) = attempts.join_next().await {
@@ -320,13 +373,14 @@ impl MDnsDiscovery {
                     continue;
                 }
             };
-            let ip = addr.ip();
-
             // The frontend builds its target as `ip + ":" + port`, so an IPv6
-            // literal has to carry its brackets.
-            let ip_str = match ip {
-                IpAddr::V6(v6) => format!("[{v6}]"),
-                IpAddr::V4(v4) => v4.to_string(),
+            // literal has to carry its brackets, and a link-local one its scope.
+            let ip_str = match addr {
+                SocketAddr::V6(v6) if v6.scope_id() != 0 => {
+                    format!("[{}%{}]", v6.ip(), v6.scope_id())
+                }
+                SocketAddr::V6(v6) => format!("[{}]", v6.ip()),
+                SocketAddr::V4(v4) => v4.ip().to_string(),
             };
 
             return Some(EndpointInfo {
@@ -334,7 +388,7 @@ impl MDnsDiscovery {
                 id: addr.to_string(),
                 name: Some(device_name.to_string()),
                 ip: Some(ip_str),
-                port: Some(port.to_string()),
+                port: Some(addr.port().to_string()),
                 rtype: Some(device_type.clone()),
                 present: Some(true),
                 qr_match: Some(qr_match),
@@ -348,18 +402,20 @@ impl MDnsDiscovery {
 /// Whether a resolve should be probed: always for a peer we haven't cached,
 /// and for a cached one only when the address we reach it on is no longer
 /// among those it advertises, or its port changed.
-fn needs_probe(cached: Option<&EndpointInfo>, candidates: &[IpAddr], port: u16) -> bool {
+fn needs_probe(cached: Option<&EndpointInfo>, candidates: &[SocketAddr]) -> bool {
     let Some(cached) = cached else {
         return true;
     };
     match cached.id.parse::<SocketAddr>() {
-        Ok(reached) => reached.port() != port || !candidates.contains(&reached.ip()),
+        Ok(reached) => !candidates.contains(&reached),
         Err(_) => true,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use super::*;
 
     fn cached(id: &str) -> EndpointInfo {
@@ -371,15 +427,56 @@ mod tests {
 
     #[test]
     fn a_cached_peer_is_probed_again_only_when_it_moves() {
-        let ip: IpAddr = "192.168.1.20".parse().unwrap();
-        let other: IpAddr = "192.168.1.21".parse().unwrap();
+        let ip: SocketAddr = "192.168.1.20:5000".parse().unwrap();
+        let other: SocketAddr = "192.168.1.21:5000".parse().unwrap();
+        let new_port: SocketAddr = "192.168.1.20:5001".parse().unwrap();
         let peer = cached("192.168.1.20:5000");
 
-        assert!(needs_probe(None, &[ip], 5000));
-        assert!(!needs_probe(Some(&peer), &[ip], 5000));
-        assert!(!needs_probe(Some(&peer), &[other, ip], 5000));
-        assert!(needs_probe(Some(&peer), &[ip], 5001));
-        assert!(needs_probe(Some(&peer), &[other], 5000));
+        assert!(needs_probe(None, &[ip]));
+        assert!(!needs_probe(Some(&peer), &[ip]));
+        assert!(!needs_probe(Some(&peer), &[other, ip]));
+        assert!(needs_probe(Some(&peer), &[new_port]));
+        assert!(needs_probe(Some(&peer), &[other]));
+    }
+
+    /// The front end connects to this text, so the interface has to survive it.
+    #[test]
+    fn a_link_local_address_keeps_its_interface() {
+        let ip = "fe80::1".parse().unwrap();
+        let addr = link_local(ip, 5000, 3).unwrap();
+        assert_eq!(addr.to_string(), "[fe80::1%3]:5000");
+        assert_eq!(addr.to_string().parse::<SocketAddr>().unwrap(), addr);
+        assert!(!needs_probe(Some(&cached(&addr.to_string())), &[addr]));
+        assert!(link_local(ip, 5000, 0).is_none());
+        assert!(candidate(&IpAddr::V6(ip).into(), 5000).is_none());
+    }
+
+    /// A phone that is asleep at first is still found once it wakes.
+    #[tokio::test]
+    async fn a_peer_that_does_not_answer_at_first_is_tried_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let probe = tokio::spawn(async move {
+            MDnsDiscovery::probe_until_reached(
+                "peer",
+                vec![addr],
+                "Phone",
+                &DeviceType::Phone,
+                false,
+            )
+            .await
+        });
+        sleep(Duration::from_millis(200)).await;
+        assert!(!probe.is_finished());
+
+        let _listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let found = timeout(Duration::from_secs(10), probe)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, addr.to_string());
     }
 
     /// An address that never answers must not hold up one that does.
@@ -388,15 +485,14 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // TEST-NET-1: routable-looking, never answers, so its connect hangs.
-        let unreachable: IpAddr = "192.0.2.1".parse().unwrap();
-        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let unreachable = SocketAddr::new("192.0.2.1".parse().unwrap(), port);
+        let local = SocketAddr::new("127.0.0.1".parse().unwrap(), port);
 
         let found = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             MDnsDiscovery::probe_candidates(
                 "peer",
                 vec![unreachable, local],
-                port,
                 "Phone",
                 &DeviceType::Phone,
                 false,

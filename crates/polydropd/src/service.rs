@@ -75,6 +75,14 @@ struct Meter {
     done: u64,
 }
 
+/// A Quick Share send, ready to go to the engine.
+struct Held {
+    transfer: String,
+    device: String,
+    name: String,
+    paths: Vec<String>,
+}
+
 pub struct Service {
     state: Shared,
     config_file: ConfigFile,
@@ -82,6 +90,10 @@ pub struct Service {
     quick_share: QuickShare,
     signals: Signals,
     airdrop: AirDrop,
+    /// Quick Share sends that wait for the AirDrop radio to go off.
+    held: Vec<Held>,
+    /// When the AirDrop session they interrupted was to end.
+    resume_airdrop: Option<u64>,
     /// Clients that want Quick Share devices, also while Quick Share is off.
     searching: HashSet<String>,
     /// Whether the Quick Share engine is searching.
@@ -176,6 +188,8 @@ impl Service {
             quick_share,
             signals,
             airdrop: AirDrop::default(),
+            held: Vec::new(),
+            resume_airdrop: None,
             searching: HashSet::new(),
             discovering: false,
             meters: HashMap::new(),
@@ -194,6 +208,7 @@ impl Service {
         tokio::pin!(stop);
         let mut clock = tokio::time::interval(Duration::from_secs(1));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        airdrop::tidy().await;
         loop {
             // Without a deadline to watch, the service sleeps until something happens.
             let deadline = {
@@ -394,6 +409,7 @@ impl Service {
         config.airdrop_enabled = enabled;
         self.save(config)?;
         if !enabled {
+            self.resume_airdrop = None;
             self.hide_airdrop(String::new()).await;
         }
         Ok(())
@@ -401,6 +417,7 @@ impl Service {
 
     async fn show_airdrop(&mut self, seconds: u32) -> Result<(), Error> {
         if seconds == 0 {
+            self.resume_airdrop = None;
             self.hide_airdrop(String::new()).await;
             return Ok(());
         }
@@ -468,6 +485,8 @@ impl Service {
                     tracing::warn!("{reason}");
                 }
                 self.hide_airdrop(reason).await;
+                self.send_held().await;
+                self.continue_airdrop().await;
             }
             Update::SearchFailed => {
                 if !self.airdrop.clients.is_empty() {
@@ -603,12 +622,85 @@ impl Service {
                 self.end(&transfer.id, TransferState::Failed, vec![]).await;
                 return Err(e);
             }
-        } else if let Err(e) = self.quick_share.send(device, &transfer.device, paths).await {
-            self.end(&transfer.id, TransferState::Failed, vec![]).await;
-            return Err(Error::Unavailable(format!("{e:#}.")));
+        } else {
+            let held = Held {
+                transfer: transfer.id.clone(),
+                device: device.to_owned(),
+                name: transfer.device,
+                paths,
+            };
+            if self.makes_room(&held.name, size) {
+                // Its end sends what is held.
+                self.held.push(held);
+                self.pause_airdrop().await;
+            } else {
+                self.send_now(held).await?;
+            }
         }
         self.transfers_changed().await;
         Ok(transfer.id)
+    }
+
+    /// Whether AirDrop should step aside for this Quick Share send. Both use the
+    /// one Wi-Fi adapter, and a large file is many times faster without it.
+    fn makes_room(&self, name: &str, size: u64) -> bool {
+        self.airdrop.running()
+            && airdrop::turns_off()
+            && self.state.lock().active(AIRDROP).is_empty()
+            && rqs_lib::worth_a_direct_link(name, size)
+    }
+
+    async fn pause_airdrop(&mut self) {
+        if self.resume_airdrop.is_none() {
+            // It has no end yet while it starts.
+            let until = self.state.lock().airdrop_visibility.until();
+            self.resume_airdrop = Some(if until == 0 { now() + 600 } else { until });
+            debug!("AirDrop paused for a Quick Share transfer");
+        }
+        self.hide_airdrop(String::new()).await;
+    }
+
+    async fn send_held(&mut self) {
+        for held in std::mem::take(&mut self.held) {
+            if let Err(e) = self.send_now(held).await {
+                tracing::warn!("{e}");
+            }
+        }
+    }
+
+    async fn send_now(&mut self, held: Held) -> Result<(), Error> {
+        if let Err(e) = self
+            .quick_share
+            .send(&held.device, &held.name, held.paths)
+            .await
+        {
+            self.end(&held.transfer, TransferState::Failed, vec![])
+                .await;
+            return Err(Error::Unavailable(format!("{e:#}.")));
+        }
+        Ok(())
+    }
+
+    /// Give AirDrop back what is left of its time after the last Quick Share
+    /// transfer.
+    async fn continue_airdrop(&mut self) {
+        // Its end, still to come, calls this again.
+        if self.airdrop.running()
+            || !self.held.is_empty()
+            || !self.state.lock().active(QUICK_SHARE).is_empty()
+        {
+            return;
+        }
+        let Some(until) = self.resume_airdrop.take() else {
+            return;
+        };
+        // Starting the radio takes about half a minute.
+        let left = u32::try_from(until.saturating_sub(now())).unwrap_or(0);
+        if left > 60
+            && let Err(e) = self.show_airdrop(left.min(600)).await
+        {
+            tracing::warn!("AirDrop stays off: {e}");
+        }
     }
 
     async fn accept(&mut self, id: &str) -> Result<(), Error> {
@@ -641,6 +733,12 @@ impl Service {
     async fn cancel(&mut self, id: &str) -> Result<(), Error> {
         if self.state.lock().waiting_request(id).is_ok() {
             return self.decline(id, TransferState::Declined).await;
+        }
+        if let Some(held) = self.held.iter().position(|h| h.transfer == id) {
+            self.held.remove(held);
+            self.end(id, TransferState::Cancelled, vec![]).await;
+            self.continue_airdrop().await;
+            return Ok(());
         }
         // The engine confirms with an event once it has cleaned up.
         let engine_id = self.state.lock().engine_id(id)?.to_owned();
@@ -762,6 +860,7 @@ impl Service {
                     .map(|t| t.id.clone());
                 if let Some(id) = id {
                     self.end(&id, state, paths).await;
+                    self.continue_airdrop().await;
                 }
             }
         }

@@ -114,15 +114,15 @@ const SANE_FRAME_LENGTH: usize = 5 * 1024 * 1024;
 pub struct BleChannel {
     /// Hand to `OutboundRequest`.
     pub stream: tokio::io::DuplexStream,
-    // The upgrade hooks. Only Windows can move a send onto WiFi (it joins the
-    // phone's hotspot), so elsewhere there is nothing to hand them to.
+    // The upgrade hooks. Only Windows and Linux can move a send onto WiFi (they
+    // join the phone's hotspot), so elsewhere there is nothing to hand them to.
     /// Where the upgrade listener delivers the socket the peer connected on.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub upgrade_tx: tokio::sync::mpsc::UnboundedSender<tokio::net::TcpStream>,
     /// Signals that the old channel is released and the stream may move, with
     /// how many bytes the sender had written by then: all of them go out over
     /// BLE before the move.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub switch_tx: tokio::sync::mpsc::UnboundedSender<u64>,
     /// Fired once the upgraded socket is actually spliced in.
     ///
@@ -131,7 +131,7 @@ pub struct BleChannel {
     /// CLIENT_INTRODUCTION, so anything still going out over BLE in that window
     /// is written to a link nobody reads - yet counted as sent, leaving our
     /// offsets megabytes ahead of what the peer actually received.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub switched: std::sync::Arc<tokio::sync::Notify>,
 }
 
@@ -163,6 +163,28 @@ fn find_characteristic(peripheral: &Peripheral, uuid: Uuid) -> Option<Characteri
         .find(|c| c.uuid == uuid)
 }
 
+/// Connect to the peer discovery found at this address over classic Bluetooth,
+/// or over its L2CAP channel if it named no classic address.
+#[cfg(target_os = "linux")]
+pub async fn open_fast_by_address(
+    address: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<BleChannel, anyhow::Error> {
+    if let Some(phone) = super::classic_address(address) {
+        return tokio::select! {
+            r = super::open_rfcomm(phone) => r,
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled while connecting")),
+        };
+    }
+    let found = super::discovered_peripheral(address).zip(super::discovered_psm(address));
+    let (peripheral, psm) =
+        found.ok_or_else(|| anyhow::anyhow!("{address} offers no L2CAP channel"))?;
+    tokio::select! {
+        r = super::open_l2cap(peripheral, psm) => r,
+        _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled while connecting to {address}")),
+    }
+}
+
 /// Open a Weave socket to the peer discovery found at this address.
 ///
 /// Deliberately does *not* scan. These are resolvable private addresses that
@@ -182,19 +204,14 @@ pub async fn open_ble_by_address(
         )
     })?;
 
-    // L2CAP first where the peer offers it - `blea_l2cap` says why the GATT
+    // Classic Bluetooth or L2CAP first where the peer offers it - `blea_l2cap` says why the GATT
     // socket below is not the one to want on Linux. Failure falls through to
     // it: the PSM is only as current as the advertisement it came from.
     #[cfg(target_os = "linux")]
-    if let Some(psm) = super::discovered_psm(address) {
-        let opened = tokio::select! {
-            r = super::open_l2cap(peripheral.clone(), psm) => r,
-            _ = cancel.cancelled() => {
-                return Err(anyhow::anyhow!("cancelled while connecting to {address}"));
-            }
-        };
-        match opened {
+    if super::classic_address(address).is_some() || super::discovered_psm(address).is_some() {
+        match open_fast_by_address(address, cancel).await {
             Ok(channel) => return Ok(channel),
+            Err(e) if cancel.is_cancelled() => return Err(e),
             Err(e) => warn!("{INNER_NAME}: {e:#}; falling back to the GATT socket"),
         }
     }
@@ -707,16 +724,16 @@ pub async fn open(peripheral: Peripheral) -> Result<BleChannel, anyhow::Error> {
 
     // Without a taker for the upgrade hooks, close them now: the pump's
     // upgrade and switch branches then end instead of waiting forever.
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     drop((upgrade_tx, switch_tx, switched));
 
     Ok(BleChannel {
         stream: near,
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         upgrade_tx,
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         switch_tx,
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         switched,
     })
 }

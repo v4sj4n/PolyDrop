@@ -80,6 +80,18 @@ pub use blea_discovery::*;
 mod wifi_join_win;
 #[cfg(all(feature = "experimental", target_os = "windows"))]
 pub use wifi_join_win::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod rfcomm_send;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use rfcomm_send::open_rfcomm;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod direct_link;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use direct_link::*;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+mod wifi_join_linux;
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+pub use wifi_join_linux::*;
 #[cfg(all(feature = "experimental", target_os = "windows"))]
 mod hotspot_win;
 #[cfg(all(feature = "experimental", target_os = "windows"))]

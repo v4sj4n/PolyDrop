@@ -13,6 +13,8 @@ path = "src/bin.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bluer = { version = "0.17", features = ["full"], optional = true }
+# Joining the phone's hotspot goes through NetworkManager's D-Bus interface.
+zbus = { version = "6.8", default-features = false, features = ["proxy", "tokio"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
@@ -78,7 +80,7 @@ prost = "0.14"
 rand = "0.10"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.1"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.54", features = ["macros", "rt", "rt-multi-thread", "net", "sync", "time", "io-util", "signal"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -90,4 +92,4 @@ prost-build = "0.14"
 
 [features]
 default = ["experimental"]
-experimental = ["bluer", "btleplug", "windows", "windows-future"]
+experimental = ["bluer", "btleplug", "windows", "windows-future", "zbus"]

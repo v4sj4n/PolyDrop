@@ -13,6 +13,8 @@ use ts_rs::TS;
 
 use crate::channel::{ChannelDirection, ChannelMessage};
 use crate::errors::AppError;
+#[cfg(feature = "experimental")]
+use crate::hdl::UpgradeOver;
 use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, State, Visibility};
 use crate::qr::QrPeers;
 use crate::utils::RemoteDeviceInfo;
@@ -137,16 +139,44 @@ fn classify_accept_error(e: &std::io::Error) -> AcceptError {
 /// What the BLE send path hands `drive_outbound` so a transfer can move onto
 /// WiFi: where the upgraded socket arrives, the release signal (carrying how
 /// many bytes were written by then), and the splice notification. Only Windows
-/// can join the phone's hotspot, so elsewhere the type has no values and a send
-/// always stays on the transport it started on.
-#[cfg(all(feature = "experimental", target_os = "windows"))]
+/// and Linux can join the phone's hotspot, so elsewhere the type has no values
+/// and a send always stays on the transport it started on.
+#[cfg(all(
+    feature = "experimental",
+    any(target_os = "windows", target_os = "linux")
+))]
 type UpgradeSinks = (
     tokio::sync::mpsc::UnboundedSender<tokio::net::TcpStream>,
     tokio::sync::mpsc::UnboundedSender<u64>,
     std::sync::Arc<tokio::sync::Notify>,
+    UpgradeOver,
 );
-#[cfg(not(all(feature = "experimental", target_os = "windows")))]
+#[cfg(not(all(
+    feature = "experimental",
+    any(target_os = "windows", target_os = "linux")
+)))]
 type UpgradeSinks = std::convert::Infallible;
+
+/// Whether a send ended because the peer's own hotspot was out of reach.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn is_no_direct_link(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(AppError::NoDirectLink))
+}
+
+/// Set up a socket a file is about to go out on.
+pub(crate) fn tune_for_sending(socket: &TcpStream) -> std::io::Result<()> {
+    // The handshake is many small frames, each waiting for an answer.
+    socket.set_nodelay(true)?;
+    // The default algorithm slows down after every lost packet, and Wi-Fi
+    // loses some all the time. BBR does not, but the kernel offers it only
+    // when its module is loaded.
+    #[cfg(target_os = "linux")]
+    match socket2::SockRef::from(socket).set_tcp_congestion(b"bbr") {
+        Ok(()) => debug!("{INNER_NAME}: sending with BBR"),
+        Err(e) => debug!("{INNER_NAME}: BBR is not available: {e}"),
+    }
+    Ok(())
+}
 
 /// How one send differs from the defaults: what its transport needs, and
 /// whether the peer scanned our QR code.
@@ -246,6 +276,9 @@ impl TcpServer {
                             }
                             let remote_addr = normalize_addr(remote_addr);
                             trace!("{INNER_NAME}: new client: {remote_addr}");
+                            if let Err(e) = socket.set_nodelay(true) {
+                                debug!("{INNER_NAME}: cannot send small frames at once: {e}");
+                            }
                             let esender = self.sender.clone();
                             let csender = self.sender.clone();
                             let closed = ClosedSignal(self.connection_closed.clone());
@@ -258,7 +291,7 @@ impl TcpServer {
                                     match ir.handle().await {
                                         Ok(_) => {},
                                         Err(e) => match e.downcast_ref() {
-                                            Some(AppError::NotAnError) => break,
+                                            Some(AppError::NotAnError | AppError::NoDirectLink) => break,
                                             None => {
                                                 if ir.state.state == State::Initial {
                                                     // A peer that opens a connection and leaves
@@ -354,6 +387,17 @@ impl TcpServer {
     ) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
 
+        // Bluetooth often sees a phone before the network does. Once both have,
+        // Bluetooth is only the way to the phone's hotspot, decided below.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        let si = match crate::hdl::network_address(&si.name) {
+            Some(addr) if si.addr.starts_with("ble:") => {
+                info!("{INNER_NAME}: it is on the network too, at {addr}");
+                SendInfo { addr, ..si }
+            }
+            _ => si,
+        };
+
         #[cfg(feature = "experimental")]
         if let Some(address) = si.addr.strip_prefix("ble:") {
             // Stop advertising as a receiver for the duration, too. The phone
@@ -365,72 +409,137 @@ impl TcpServer {
 
             let address = address.to_string();
             let channel = crate::hdl::open_ble_by_address(&address, &ctk).await?;
-
-            // Stop BLE scanning now that we are connected - not before. A scan
-            // and a connection share the radio, and scanning through a transfer
-            // cost ~5x throughput, so the pause is worth holding for the
-            // transfer. But acquiring it earlier deadlocked the connect itself:
-            // if the stored address had gone stale (they rotate), the refresh
-            // needs to scan to find the phone's current one, and a pause held
-            // from the top blocked that scan - so every retry failed with
-            // "could not find ... out of range" while discovery sat paused by
-            // the very send that needed it. RAII, so every exit releases it.
-            #[cfg(feature = "experimental")]
-            let _pause = crate::hdl::DiscoveryPause::new();
-
-            #[cfg(target_os = "windows")]
-            let (stream, upgrade_sinks) = (
-                channel.stream,
-                Some((channel.upgrade_tx, channel.switch_tx, channel.switched)),
-            );
-            #[cfg(not(target_os = "windows"))]
-            let (stream, upgrade_sinks) = (channel.stream, None);
-            // 8 KB, not the default 512 KB. Nothing else happens while a chunk
-            // is being written, so the chunk size is also the granularity at
-            // which this transport can react to anything.
-            //
-            // 512 KB was ~25s at BLE speeds: keepalives went unanswered until
-            // the peer closed at 30s, and cancel was inert for the same 25s.
-            // 32 KB fixed that but was still coarse - measured at the real
-            // ~7 KB/s it is ~4.5s, and the bandwidth upgrade paid for it
-            // directly: the peer released the old channel and the stream could
-            // not move for a further ten seconds because a chunk was already in
-            // flight. Nothing was waiting on the peer; it was purely this.
-            //
-            // 8 KB is ~1.1s at the same rate. Throughput is unaffected because
-            // BLE is radio-bound, not per-chunk-overhead-bound - and this size
-            // only applies until the upgrade lands, after which chunks go back
-            // to 512 KB for the fast medium.
-            //
-            // NB: the first BLE outbound after launch tends to die in the
-            // handshake and a manual re-send works. An automatic retry was
-            // tried and reverted - it reconnected without disconnecting first,
-            // so each retry hit an already-open Weave connection, timed out over
-            // 10s, and rescanned for a phone that (being connected to us) was no
-            // longer advertising, cascading into a shutdown hang. If retried
-            // again it must disconnect the peripheral between attempts and not
-            // block shutdown.
-            return Self::drive_outbound(
-                endpoint_id,
-                sender,
-                ctk,
-                si,
-                stream,
-                OutboundOptions {
-                    chunk_size: Some(8 * 1024),
-                    upgrade_sinks,
-                    qr_key,
-                },
-            )
-            .await;
+            #[cfg(target_os = "linux")]
+            let hotspot = crate::hdl::can_join().await;
+            #[cfg(not(target_os = "linux"))]
+            let hotspot = true;
+            let over = UpgradeOver { hotspot, lan: true };
+            return Self::send_over_ble(endpoint_id, sender, ctk, si, channel, over, qr_key).await;
         }
 
+        // A large file to a phone on a slow band goes over the phone's own
+        // hotspot, which it offers only when the send starts over Bluetooth.
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        if let OutboundPayload::Files(files) = &si.ob {
+            if let Some(address) = crate::hdl::direct_address(&si.name, files).await {
+                let _adv = crate::hdl::AdvertisePause::new();
+                let _pause = crate::hdl::DiscoveryPause::new();
+                match crate::hdl::open_fast_by_address(&address, &ctk).await {
+                    Ok(channel) => {
+                        // Only the hotspot: the shared network is what this
+                        // is here to avoid.
+                        let over = UpgradeOver {
+                            hotspot: true,
+                            lan: false,
+                        };
+                        let sent = Self::send_over_ble(
+                            endpoint_id,
+                            sender.clone(),
+                            ctk.clone(),
+                            si.clone(),
+                            channel,
+                            over,
+                            qr_key.clone(),
+                        )
+                        .await;
+                        match sent {
+                            Err(e) if is_no_direct_link(&e) => {
+                                info!("{INNER_NAME}: {e:#}; starting again over the network");
+                                crate::hdl::note_failure(&si.name);
+                            }
+                            sent => return sent,
+                        }
+                    }
+                    Err(e) => info!("{INNER_NAME}: no direct link: {e:#}; using the network"),
+                }
+            }
+        }
+
+        // A Bluetooth scan takes airtime from the Wi-Fi beside it.
+        #[cfg(feature = "experimental")]
+        let _pause = crate::hdl::DiscoveryPause::new();
         let socket = TcpStream::connect(si.addr.clone()).await?;
+        tune_for_sending(&socket)?;
         let options = OutboundOptions {
             qr_key,
             ..Default::default()
         };
         Self::drive_outbound(endpoint_id, sender, ctk, si, socket, options).await
+    }
+
+    /// Send over an open BLE channel, and off it as soon as the peer offers one
+    /// of the mediums in `over`.
+    #[cfg(feature = "experimental")]
+    async fn send_over_ble(
+        endpoint_id: [u8; 4],
+        sender: Sender<ChannelMessage>,
+        ctk: CancellationToken,
+        si: SendInfo,
+        channel: crate::hdl::BleChannel,
+        over: UpgradeOver,
+        qr_key: Option<SigningKey>,
+    ) -> Result<(), anyhow::Error> {
+        // Stop BLE scanning now that we are connected - not before. A scan
+        // and a connection share the radio, and scanning through a transfer
+        // cost ~5x throughput, so the pause is worth holding for the
+        // transfer. But acquiring it earlier deadlocked the connect itself:
+        // if the stored address had gone stale (they rotate), the refresh
+        // needs to scan to find the phone's current one, and a pause held
+        // from the top blocked that scan - so every retry failed with
+        // "could not find ... out of range" while discovery sat paused by
+        // the very send that needed it. RAII, so every exit releases it.
+        let _pause = crate::hdl::DiscoveryPause::new();
+
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        let (stream, upgrade_sinks) = (
+            channel.stream,
+            Some((
+                channel.upgrade_tx,
+                channel.switch_tx,
+                channel.switched,
+                over,
+            )),
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let (stream, upgrade_sinks) = (channel.stream, None);
+        // 8 KB, not the default 512 KB. Nothing else happens while a chunk
+        // is being written, so the chunk size is also the granularity at
+        // which this transport can react to anything.
+        //
+        // 512 KB was ~25s at BLE speeds: keepalives went unanswered until
+        // the peer closed at 30s, and cancel was inert for the same 25s.
+        // 32 KB fixed that but was still coarse - measured at the real
+        // ~7 KB/s it is ~4.5s, and the bandwidth upgrade paid for it
+        // directly: the peer released the old channel and the stream could
+        // not move for a further ten seconds because a chunk was already in
+        // flight. Nothing was waiting on the peer; it was purely this.
+        //
+        // 8 KB is ~1.1s at the same rate. Throughput is unaffected because
+        // BLE is radio-bound, not per-chunk-overhead-bound - and this size
+        // only applies until the upgrade lands, after which chunks go back
+        // to 512 KB for the fast medium.
+        //
+        // NB: the first BLE outbound after launch tends to die in the
+        // handshake and a manual re-send works. An automatic retry was
+        // tried and reverted - it reconnected without disconnecting first,
+        // so each retry hit an already-open Weave connection, timed out over
+        // 10s, and rescanned for a phone that (being connected to us) was no
+        // longer advertising, cascading into a shutdown hang. If retried
+        // again it must disconnect the peripheral between attempts and not
+        // block shutdown.
+        Self::drive_outbound(
+            endpoint_id,
+            sender,
+            ctk,
+            si,
+            stream,
+            OutboundOptions {
+                chunk_size: Some(8 * 1024),
+                upgrade_sinks,
+                qr_key,
+            },
+        )
+        .await
     }
 
     /// The transport-independent half of `connect`: everything after a stream
@@ -469,12 +578,18 @@ impl TcpServer {
             or.set_qr_key(key);
         }
         if let Some(sinks) = options.upgrade_sinks {
-            #[cfg(all(feature = "experimental", target_os = "windows"))]
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
             {
-                let (upgrade_tx, switch_tx, switched) = sinks;
-                or.set_upgrade_sinks(upgrade_tx, switch_tx, switched);
+                let (upgrade_tx, switch_tx, switched, over) = sinks;
+                or.set_upgrade_sinks(upgrade_tx, switch_tx, switched, over);
             }
-            #[cfg(not(all(feature = "experimental", target_os = "windows")))]
+            #[cfg(not(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            )))]
             match sinks {}
         }
 
@@ -493,6 +608,8 @@ impl TcpServer {
                     if let Err(e) = r {
                         match e.downcast_ref() {
                             Some(AppError::NotAnError) => break,
+                            // Not the end: `connect` sends another way.
+                            Some(AppError::NoDirectLink) => return Err(e),
                             None => {
                                 // Report a failure in State::Initial too.
                                 //
@@ -539,7 +656,10 @@ impl TcpServer {
         // Every way out of the loop above ends the transfer, shutdown through
         // `ctk` included, so this is where a WiFi upgrade is undone for all of
         // them. A second call after `handle` already did it is harmless.
-        #[cfg(all(feature = "experimental", target_os = "windows"))]
+        #[cfg(all(
+            feature = "experimental",
+            any(target_os = "windows", target_os = "linux")
+        ))]
         or.cleanup_upgrade().await;
 
         Ok(())

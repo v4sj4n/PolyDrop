@@ -1,6 +1,6 @@
 # PolyDrop
 
-A Linux desktop app that exchanges files with nearby Android phones through Quick Share. Nothing needs to be installed on the phone. Experimental AirDrop support targets the 16-inch M4 Pro running Aurora Linux. The [first radio test](bench/RESULTS.md#airdrop-on-aurora) failed on kernel 7.3.0-1-99-ARCH.
+A Linux desktop app that exchanges files with nearby Android phones through Quick Share. Nothing needs to be installed on the phone. Experimental AirDrop support targets Apple Silicon Macs with Broadcom Wi-Fi running Aurora Linux. The [first radio test](bench/RESULTS.md#airdrop-on-aurora), on a 16-inch M4 Pro, failed on kernel 7.3.0-1-99-ARCH.
 
 **Status: early development.** It has only been tested between two computers so far, not with a real phone. See the [design](docs/designs/project-polydrop.md) and the [plan](docs/starting-plan.md).
 
@@ -64,6 +64,10 @@ Put the phone and computer on the same Wi-Fi network. On a trusted network, allo
 *   **Phone to computer:** press "Show for 10 minutes", then share a file on the phone with Quick Share and pick the computer.
 *   **Computer to phone:** set Quick Share on the phone to receive from everyone. Drop files directly on the phone's card or press "Choose files". You can also drop files elsewhere in the main window, wait for the phone to appear, then press "Send" beside its name.
 
+A file of about 40 MB or more, sent to a phone on the 2.4 GHz band, takes a direct route: the phone opens its own 5 GHz Wi-Fi, the computer joins it, sends, and returns to its network. The computer is away from its own network for about 10 seconds, and the phone may protect the file with that Wi-Fi's password only. 100 MB took 8 to 9 seconds from accepting this way (M5 MacBook Pro and Galaxy S25 Ultra). It needs Bluetooth and NetworkManager. If the phone's Wi-Fi cannot be reached, the file goes through the router and the phone asks a second time. No saved network is changed.
+
+If both devices use the router's 5 GHz band, files stay on your network. That is fast as well.
+
 Both devices show the same 4-digit code. Decline if the codes differ.
 
 The app needs no particular desktop: it draws its own window and file browser, and runs on GNOME, KDE and plain window managers, on Wayland and X11.
@@ -76,11 +80,22 @@ The app needs no particular desktop: it draws its own window and file browser, a
 
 Settings has a switch for Quick Share and one for AirDrop. In a terminal, use `./target/release/polydrop quick-share off` and `./target/release/polydrop airdrop off`. Turning one off hides this computer on it, stops its search and cancels its running transfers. The choice is remembered. Quick Share keeps its TCP port open while off, and declines every request.
 
-### Experimental AirDrop on the 16-inch M4 Pro
+### Experimental AirDrop on Apple Silicon Macs
+
+The controls appear on any Apple Silicon Mac whose Wi-Fi uses the `brcmfmac` driver. That does not mean the radio has been tested on that model. Macs with Apple's own N1 Wi-Fi chip are not supported, because the helper only drives Broadcom chips.
 
 PolyDrop uses [Owly](https://github.com/t4t5/owly) for file transfers and the separate [Omdrop AWDL helper](https://github.com/netmojo-systems/omdrop-awdl) for the radio. The helper needs an Aurora kernel with working AWDL support. Check the [carrier fix](https://github.com/aurora-silicon/linux/pull/8039) if the transmit test fails or `awdl0` never gains carrier. Having the `awdl` driver parameter alone does not prove the radio works.
 
-On an up-to-date Aurora system, install the helper with `sudo pacman -S --needed omdrop-awdl`. The optional Bluetooth wake advertisement uses BlueZ, python-dbus and python-gobject. Run PolyDrop as your normal desktop user. Leave other AirDrop apps off.
+On an up-to-date Aurora system, install the helper with `sudo pacman -S --needed omdrop-awdl`. That helper leaves the AirDrop radio on after a session, which slows Wi-Fi down and keeps Quick Share off its fast route. These two files let PolyDrop turn it off:
+
+```sh
+sudo install -Dm755 packaging/polydrop-radio-off /usr/lib/polydrop/polydrop-radio-off
+sudo install -Dm644 packaging/io.github.v4sj4n.PolyDrop.policy -t /usr/share/polkit-1/actions/
+```
+
+With them installed, a large Quick Share transfer pauses AirDrop and starts it again afterwards for the time it had left.
+
+The optional Bluetooth wake advertisement uses BlueZ, python-dbus and python-gobject. Run PolyDrop as your normal desktop user. Leave other AirDrop apps off.
 
 While the AirDrop window is open and an app or command is searching, PolyDrop connects to every Apple device in range to ask for its name.
 
