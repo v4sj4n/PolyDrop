@@ -4184,6 +4184,7 @@ dependencies = [
  "uuid",
  "windows",
  "windows-future",
+ "zbus 6.8.0",
 ]
 
 [[package]]
@@ -6860,6 +6861,7 @@ dependencies = [
  "ordered-stream",
  "serde",
  "serde_repr",
+ "tokio",
  "uds_windows",
  "uuid",
  "windows-sys 0.101.0",

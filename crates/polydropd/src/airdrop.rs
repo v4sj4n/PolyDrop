@@ -21,7 +21,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::service::Shared;
 use crate::state::Request;
 
-pub use radio::{capability, previous_failure};
+pub use radio::{capability, previous_failure, tidy, turns_off};
 
 pub enum Decision {
     Accept,
@@ -179,6 +179,12 @@ async fn window(
     tx: &mpsc::Sender<Update>,
     stopped: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
+    // A Quick Share send may still be on its way back from a phone's hotspot.
+    tokio::select! {
+        biased;
+        _ = &mut *stopped => return Ok(()),
+        () = rqs_lib::own_network() => {}
+    }
     ensure!(
         !radio::visible().await?,
         "Another app is already using AirDrop. Stop its session first."

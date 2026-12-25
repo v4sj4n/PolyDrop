@@ -50,8 +50,14 @@ pub struct JoinedAp {
 pub async fn join(
     ssid: &str,
     password: &str,
+    _mhz: Option<u32>,
+    accepted: CancellationToken,
     cancel: CancellationToken,
 ) -> Result<JoinedAp, anyhow::Error> {
+    tokio::select! {
+        _ = accepted.cancelled() => {}
+        _ = cancel.cancelled() => return Err(anyhow!("the join was cancelled")),
+    }
     let (tx, rx) = mpsc::channel::<Result<JoinedAp, String>>();
     let (ssid, password) = (ssid.to_string(), password.to_string());
 

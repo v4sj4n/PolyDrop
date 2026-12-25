@@ -1,14 +1,23 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use bluer::adv::Advertisement;
 use bluer::UuidExt;
-use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const SERVICE_DATA: Bytes = Bytes::from_static(&[
-    252, 18, 142, 1, 66, 0, 0, 0, 0, 0, 0, 0, 0, 0, 191, 45, 91, 160, 225, 216, 117, 36, 202, 0,
-]);
+/// Phones announce themselves on the network only after hearing this beacon, and
+/// they scan in short bursts. BlueZ's default is one beacon every 1.28 s.
+const INTERVAL: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(150));
+
+/// The beacon Android sends when its share sheet opens. The salt and ID hash are
+/// new for every search, so a phone does not take it for one it already handled.
+fn service_data() -> Vec<u8> {
+    let mut data = vec![0xfc, 0x12, 0x8e, 0x01, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    data.extend(rand::random::<[u8; 9]>());
+    data.push(0);
+    data
+}
 
 const INNER_NAME: &str = "BleAdvertiser";
 
@@ -48,10 +57,16 @@ impl BleAdvertiser {
         );
 
         let service_uuid = Uuid::from_u16(0xFE2C);
-        let handle = self
-            .adapter
-            .advertise(self.get_advertisment(service_uuid, SERVICE_DATA))
-            .await?;
+        let mut advertisement = self.get_advertisment(service_uuid, service_data());
+        let handle = match self.adapter.advertise(advertisement.clone()).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                warn!("{INNER_NAME}: cannot advertise quickly, using the default interval: {e}");
+                advertisement.min_interval = None;
+                advertisement.max_interval = None;
+                self.adapter.advertise(advertisement).await?
+            }
+        };
         ctk.cancelled().await;
         info!("{INNER_NAME}: tracker cancelled, returning");
         drop(handle);
@@ -59,11 +74,27 @@ impl BleAdvertiser {
         Ok(())
     }
 
-    fn get_advertisment(&self, service_uuid: Uuid, adv_data: Bytes) -> Advertisement {
+    fn get_advertisment(&self, service_uuid: Uuid, adv_data: Vec<u8>) -> Advertisement {
         Advertisement {
             advertisement_type: bluer::adv::Type::Broadcast,
-            service_data: [(service_uuid, adv_data.into())].into(),
+            service_data: [(service_uuid, adv_data)].into(),
+            min_interval: Some(INTERVAL.0),
+            max_interval: Some(INTERVAL.1),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_beacon_is_new_but_keeps_the_fixed_part() {
+        let (a, b) = (service_data(), service_data());
+        assert_eq!(a.len(), 24);
+        assert_eq!(a[..14], b[..14]);
+        assert_ne!(a[14..23], b[14..23]);
+        assert_eq!(a[23], 0);
     }
 }

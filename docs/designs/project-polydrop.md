@@ -85,9 +85,9 @@ A Linux user who wants to move a video from their phone to their computer has th
 *   **Which Galaxy model and One UI version is the test phone?** Record it in `bench/RESULTS.md`.
 *   **Is an iPhone available?** Phases 2 and 3 cannot be tested without one.
 *   **AirDrop on the M4 Pro.** The 16-inch M4 Pro has a Broadcom BCM4388 Wi-Fi chip. Omdrop's driver supports that chip and reports receiving from an iPhone on an M2 Pro with it. Sending is not reported on it, and no report was found for any M3, M4 or M5 Mac. The hardware test in milestone 1 answers this.
-*   **AirDrop on the M5.** Its Wi-Fi chip is unknown. Check it before installing any driver package.
+*   **AirDrop on the M5.** The 14-inch M5 (`apple,j704`) has a BCM4388 (`14e4:4434`), the same chip as the M4 Pro. Its radio is untested.
 *   **AirDrop on Intel and AMD.** [Owly](https://github.com/t4t5/owly) lists many cards as working in both directions. On nearly every working Intel card, normal Wi-Fi is off for as long as AirDrop is visible, searching or sending. Speed is also low: about 1.3 MB/s receiving and 0.5 MB/s sending on a MediaTek MT7925, and 10 to 17 seconds for one photo on an Intel AX201. Phase 3's design must decide how to present this.
-*   **Direct Wi-Fi.** No speed test was found of a Linux laptop joined to a phone's own Wi-Fi network. Milestone 6 measures it before anything is built.
+*   **Direct Wi-Fi.** Built on 2026-12-25 for sending, at the author's request and ahead of milestone 6. One phone and one computer have been measured: 57 MB/s on a Galaxy S25 Ultra's own Wi-Fi, against 3 to 4 MB/s through the router while the phone was on 2.4 GHz. Normal Wi-Fi does not stay connected: it was away for 8 seconds. Other phones and Wi-Fi cards are untested.
 
 ## Critical User Journeys (CUJs)
 
@@ -183,14 +183,14 @@ Two conclusions follow:
 
 Phase 3 gets its own design document.
 
-**No PolyDrop component needs root.** AirDrop depends on the separate radio helpers above, which do.
+**The app and its service never run as root.** AirDrop depends on the separate radio helpers above, which do. PolyDrop adds one optional script of its own, `polydrop-radio-off`, which takes no arguments and turns the AirDrop radio off after a session.
 
 ### Choosing the link
 
 1.  **Use the shared network at once.** Nothing is negotiated first, so small files are not delayed. The engine's current choice of address stays. Milestone 1 records which address phones use, and a preference for the cable is added only if it is measurably faster.
 2.  **Receiving with no shared network starts over Bluetooth** and moves to Wi-Fi as soon as the phone joins. Bluetooth runs at about 75 KB/s. If the phone has not joined within 60 seconds and more than 10 MB remains, the transfer stops and the app asks the user to connect the phone to Wi-Fi.
-3.  **Sending needs a shared network in phase 1.** Without one, the app says so. Phones reachable only over Bluetooth are not offered as targets.
-4.  **AirDrop and Quick Share share one Wi-Fi card.** AirDrop does not start while a Quick Share transfer runs, and the app says why. If AirDrop is already on, what happens depends on the card, and phase 3's design sets the rule for each mode. AirDrop search starts only when the user asks for it.
+3.  **A large file leaves a slow network.** When the phone says it is on 2.4 GHz and the file is about 40 MB or more, the send starts over Bluetooth and moves to the phone's own Wi-Fi. The computer looks for that network while still on its own, leaves only once it is in sight and the receiver has accepted, and returns afterwards. NetworkManager holds the connection in memory for PolyDrop alone, so a crash ends it. If it cannot be reached, the send starts again on the shared network, and stays there for 10 minutes. With no shared network, a phone found over Bluetooth takes the same route.
+4.  **AirDrop and Quick Share share one Wi-Fi card.** AirDrop does not start while a Quick Share transfer runs, and the app says why. If AirDrop is already on, a file that takes the direct route pauses it and starts it again for the time it had left. For other cards, phase 3's design sets the rule for each mode. AirDrop search starts only when the user asks for it.
 5.  **Tell the user what would be faster.** If a transfer over 500 MB runs on a 2.4 GHz network, the app suggests 5 GHz.
 
 The engine listens on two fixed ports, so a firewall rule is possible: 8898 for new connections, which can be changed, and 8899 for the move from Bluetooth to Wi-Fi. When the firewall blocks them, the app says so.
@@ -219,7 +219,7 @@ The engine already strips folders from incoming filenames and refuses to overwri
 
 ### Phones that show up twice
 
-A newer Android phone can appear through both protocols. PolyDrop shows both entries, labelled "Quick Share" and "AirDrop". It never hides one, because names can be shared or faked.
+A newer Android phone can appear through both protocols. The service lists both entries. The window shows one card with a "Quick Share" / "AirDrop" switch when exactly one entry of each protocol has the same name, and starts with Quick Share unless only AirDrop can be used now. Names can be shared or faked, so entries that could be different devices keep their own cards, and the card always shows which protocol is selected.
 
 ### Visibility
 
@@ -379,7 +379,7 @@ The author decided the first two. The others were rejected while drafting, and t
 *   One pending request per sender and five in total. Further requests are declined without a notification.
 *   Links are never opened, and files are never launched, without a click.
 *   Logs contain no file names, text contents or 4-digit codes at the default level.
-*   **Encryption can be reduced on some direct links.** On a phone's own Wi-Fi network, some phones send file data protected only by the Wi-Fi password. If milestone 6 leads to direct Wi-Fi, the app must say so in its settings.
+*   **Encryption can be reduced on some direct links.** On a phone's own Wi-Fi network, some phones send file data protected only by the Wi-Fi password. The Galaxy S25 Ultra does. The app says so in its settings.
 
 ### Licensing
 
@@ -434,7 +434,7 @@ If a check fails, work stops until the author decides how to proceed. Time estim
 | 2 | 1 | **Service, command line and a small app window:** devices, send, accept or decline, cancel, visibility. Includes the engine changes. First step: prove file drop into GPUI on Wayland | Goals 6, 7, 11 and 12 pass, and the safety tests pass |
 | 3 | 1 | **Samsung coverage and Bluetooth start.** Includes any Samsung changes milestone 1 showed are needed | Goals 4 and 8 pass. Goal 9 and CUJ 2 pass if a Pixel is available |
 | 4 | 1 | **Complete app and Arch package.** First public release, Quick Share only | Goals 1 to 3 and 13 pass. CUJs 1, 3 and 4 pass on GNOME, KDE and Omarchy |
-| 5 | 2 | **AirDrop on ARM Macs.** Build the AirDrop module on the back end that milestone 1b proved | The switch appears only on models where 1b found a working radio. A model loses the "experimental" label when goal 10 and CUJ 5 pass. Unknown models show no switch |
+| 5 | 2 | **AirDrop on ARM Macs.** Build the AirDrop module on the back end that milestone 1b proved | The switch appears on every Apple Silicon Mac with Broadcom Wi-Fi, tested or not. A model loses the "experimental" label when goal 10 and CUJ 5 pass. Macs without Broadcom Wi-Fi show no switch |
 | 6 | Optional | **Direct Wi-Fi experiment**, by hand, before writing code. Join a phone's Wi-Fi Direct network, first through NetworkManager, and run `iperf3` | Build it only if one phone reaches at least 1.3 times the shared-network speed and normal Wi-Fi stays connected. It then gets its own design document |
 | 7 | 3 | **AirDrop on Intel and AMD** through Owly. Start with cards that keep normal Wi-Fi connected: MediaTek MT7925 and Realtek RTL8852AE, BE and CE, with the router on channel 6, 44 or 149. Write its design document first | Goal 10 and CUJ 5 pass on at least one Intel or AMD computer. Unsupported cards and channels show a plain reason |
 | 8 | After 3 | **Other Linux distributions**, starting with one Debian-based and one Fedora-based | A fresh install completes CUJs 1 and 3 on each. The README says whether AirDrop is supported there |

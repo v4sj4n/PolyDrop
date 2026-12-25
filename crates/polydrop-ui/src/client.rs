@@ -107,13 +107,17 @@ async fn session(todo: &Receiver<Action>, updates: &Sender<Update>) -> Result<()
     let mut progress = polydrop.receive_transfer_progress().await?.fuse();
     let mut owner = polydrop.inner().receive_owner_changed().await?.fuse();
 
+    // Whether AirDrop was running at the last look.
+    let mut airdrop = false;
     polydrop.start_discovery(QUICK_SHARE).await?;
-    updates.send(Update::State(read(&polydrop).await?)).await?;
+    updates
+        .send(Update::State(refresh(&polydrop, &mut airdrop).await?))
+        .await?;
     loop {
         select! {
             change = changed.next() => {
                 change.context("The session D-Bus has stopped")?;
-                updates.send(Update::State(read(&polydrop).await?)).await?;
+                updates.send(Update::State(refresh(&polydrop, &mut airdrop).await?)).await?;
             }
             signal = progress.next() => {
                 let signal = signal.context("The session D-Bus has stopped")?;
@@ -128,7 +132,7 @@ async fn session(todo: &Receiver<Action>, updates: &Sender<Update>) -> Result<()
                     return Err(anyhow!("The PolyDrop service has stopped. Start polydropd."));
                 }
                 polydrop.start_discovery(QUICK_SHARE).await?;
-                updates.send(Update::State(read(&polydrop).await?)).await?;
+                updates.send(Update::State(refresh(&polydrop, &mut airdrop).await?)).await?;
             }
             action = todo.recv().fuse() => {
                 // The window has closed.
@@ -137,11 +141,24 @@ async fn session(todo: &Receiver<Action>, updates: &Sender<Update>) -> Result<()
                 if let Err(e) = act(&polydrop, action).await {
                     updates.send(Update::Refused(sentence(&e))).await?;
                 } else if refresh_name {
-                    updates.send(Update::State(read(&polydrop).await?)).await?;
+                    updates.send(Update::State(refresh(&polydrop, &mut airdrop).await?)).await?;
                 }
             }
         }
     }
+}
+
+/// Reads the state, and joins an AirDrop session that something else started,
+/// such as the command line or this window before it was reopened.
+async fn refresh(polydrop: &PolyDropProxy<'_>, airdrop: &mut bool) -> zbus::Result<Snapshot> {
+    let state = read(polydrop).await?;
+    let running = state.airdrop_until > 0;
+    if running && !*airdrop {
+        // It can end at this moment, which the next change shows.
+        let _ = polydrop.start_discovery(AIRDROP).await;
+    }
+    *airdrop = running;
+    Ok(state)
 }
 
 async fn read(polydrop: &PolyDropProxy<'_>) -> zbus::Result<Snapshot> {

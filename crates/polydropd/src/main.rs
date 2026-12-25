@@ -97,6 +97,9 @@ async fn main() -> Result<()> {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
+                // Logging out ends the bus. No app can reach this process after that,
+                // and it would keep Bluetooth and the port from the next one.
+                () = connection.closed() => warn!("The session D-Bus is gone"),
             }
         })
         .await;

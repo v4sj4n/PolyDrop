@@ -443,7 +443,7 @@ impl Link {
 /// older. bluer's own registration cannot be asked again from outside, so this
 /// waits on a second handle to the same socket. A failed connect ends the wait
 /// as well, and the write that follows reports it.
-async fn channel_connected(stream: &Stream) -> Result<(), anyhow::Error> {
+pub(super) async fn channel_connected(stream: &impl AsRawFd) -> Result<(), anyhow::Error> {
     // SAFETY: `stream` owns this descriptor and is borrowed for the whole
     // call, so it is open for as long as the borrow made here is used.
     let socket = unsafe { BorrowedFd::borrow_raw(stream.as_raw_fd()) }
@@ -525,18 +525,51 @@ pub async fn open_l2cap(peripheral: Peripheral, psm: u16) -> Result<BleChannel, 
     // bytes are really on their way, or "finished" means nothing.
     let (near, mut far) = tokio::io::duplex(16 * 1024);
 
+    let (upgrade_tx, mut upgrade_rx) = mpsc::unbounded_channel::<tokio::net::TcpStream>();
+    let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<u64>();
+    let switched = Arc::new(tokio::sync::Notify::new());
+    let pump_switched = switched.clone();
+
     tokio::spawn(async move {
         let mut link = Link::new(stream, Role::Sender);
         let mut pending: Vec<u8> = Vec::new();
+        // Bytes taken from the sender so far, to match against the count it
+        // gives when it asks to switch.
+        let mut taken: u64 = 0;
 
         loop {
             let mut buf = [0u8; 8192];
             tokio::select! {
+                // The sender has released this channel and writes nothing more
+                // until `switched` fires. The socket was handed over before it
+                // asked.
+                Some(written) = switch_rx.recv() => {
+                    let Ok(sock) = upgrade_rx.try_recv() else {
+                        warn!("{INNER_NAME}: asked to switch with no upgraded socket; ending the transfer");
+                        break;
+                    };
+                    if let Err(e) = finish_channel(&mut link, &mut far, &mut pending, written - taken).await {
+                        warn!("{INNER_NAME}: {e:#}");
+                        break;
+                    }
+                    // The peer reads this channel until it ends, and only then
+                    // the new one. It stays open underneath, because closing it
+                    // could discard what was just written and not yet sent.
+                    link.say_goodbye().await;
+                    info!("{INNER_NAME}: switching the stream onto the upgraded socket");
+                    pump_switched.notify_waiters();
+                    splice_upgraded(sock, &mut far).await;
+                    break;
+                }
+
                 // Outbound: whole `[u32 length][frame]` messages only.
                 r = far.read(&mut buf) => {
                     match r {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        Ok(n) => {
+                            taken += n as u64;
+                            pending.extend_from_slice(&buf[..n]);
+                        }
                     }
                     if let Err(e) = link.send_frames(&mut pending).await {
                         warn!("{INNER_NAME}: {e:#}");
@@ -586,7 +619,32 @@ pub async fn open_l2cap(peripheral: Peripheral, psm: u16) -> Result<BleChannel, 
         }
     });
 
-    Ok(BleChannel { stream: near })
+    Ok(BleChannel {
+        stream: near,
+        upgrade_tx,
+        switch_tx,
+        switched,
+    })
+}
+
+/// Send the last `left` bytes the sender wrote for this channel, which has to
+/// leave nothing of a frame behind: they were encrypted for it, and the peer
+/// reads them nowhere else.
+async fn finish_channel(
+    link: &mut Link,
+    far: &mut DuplexStream,
+    pending: &mut Vec<u8>,
+    left: u64,
+) -> Result<(), anyhow::Error> {
+    far.take(left).read_to_end(pending).await?;
+    link.send_frames(pending).await?;
+    if !pending.is_empty() {
+        return Err(anyhow!(
+            "{} B of a frame left over at the switch",
+            pending.len()
+        ));
+    }
+    Ok(())
 }
 
 /// What a channel opened to us needs from the receiver it belongs to.

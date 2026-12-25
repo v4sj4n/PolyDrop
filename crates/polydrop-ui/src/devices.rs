@@ -6,10 +6,10 @@ use gpui::{
     AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, div, prelude::FluentBuilder, px, rgb, svg,
 };
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{ActiveTheme, Disableable, Icon, StyledExt, h_flex, v_flex};
+use gpui_component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
+use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
-use polydrop_dbus::{Device, protocol_name};
+use polydrop_dbus::{AIRDROP, Device, QUICK_SHARE, protocol_name};
 
 use crate::browser::{Browser, Purpose};
 use crate::client::Action;
@@ -47,6 +47,43 @@ fn empty_hint(quick_share: bool, airdrop: bool) -> (&'static str, &'static str) 
             "Turn on Quick Share or AirDrop in Settings.",
         ),
     }
+}
+
+/// The listed devices, with the entries of one device put together: one entry,
+/// or its Quick Share entry and then its AirDrop entry.
+///
+/// Only the name tells that two entries are one device. When more than one
+/// device could be meant, every entry stays on its own.
+fn by_device(devices: &[Device]) -> Vec<Vec<&Device>> {
+    let only = |name: &str, protocol: &str| {
+        let mut found = devices
+            .iter()
+            .filter(|d| d.name == name && d.protocol == protocol);
+        found.next().filter(|_| found.next().is_none())
+    };
+    let mut cards: Vec<Vec<&Device>> = Vec::new();
+    for device in devices {
+        if cards.iter().flatten().any(|d| d.id == device.id) {
+            continue;
+        }
+        let both = (only(&device.name, QUICK_SHARE), only(&device.name, AIRDROP));
+        cards.push(match both {
+            (Some(quick_share), Some(airdrop)) if !device.name.is_empty() => {
+                vec![quick_share, airdrop]
+            }
+            _ => vec![device],
+        });
+    }
+    cards
+}
+
+/// The entry to send with: the user's choice, or else the first that works.
+fn selected<'a>(entries: &[&'a Device], choice: Option<&String>) -> &'a Device {
+    entries
+        .iter()
+        .find(|d| choice == Some(&d.protocol))
+        .or_else(|| entries.iter().find(|d| d.problem.is_none()))
+        .unwrap_or(&entries[0])
 }
 
 fn device_icon(icon: Icon, size: f32, cx: &gpui::App) -> impl IntoElement + use<> {
@@ -264,26 +301,72 @@ impl Window {
                         ),
                 )
             })
-            .children(self.state.devices.iter().map(|d| self.render_device(d, cx)))
+            .children(
+                by_device(&self.state.devices)
+                    .into_iter()
+                    .map(|entries| self.render_device(&entries, cx)),
+            )
     }
 
-    fn render_device(&self, device: &Device, cx: &mut Context<Self>) -> AnyElement {
+    /// Lets the user choose how to send to a device that is listed twice.
+    fn render_protocols(
+        &self,
+        entries: &[&Device],
+        device: &Device,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = device.name.clone();
+        let protocols: Vec<String> = entries.iter().map(|d| d.protocol.clone()).collect();
+        ToggleGroup::new(SharedString::from(format!("protocol-{}", entries[0].id)))
+            .single()
+            .segmented()
+            .outline()
+            .small()
+            .accessibility_label("Send with")
+            .children(entries.iter().map(|d| {
+                Toggle::new(SharedString::from(format!("protocol-{}", d.protocol)))
+                    .label(protocol_name(&d.protocol).to_owned())
+                    .checked(d.id == device.id)
+            }))
+            .on_click(cx.listener(move |this, checked: &Vec<bool>, _, cx| {
+                // Clicking the selected one again clears it: keep it selected.
+                if let Some(at) = checked.iter().position(|checked| *checked) {
+                    this.protocols.insert(name.clone(), protocols[at].clone());
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// `entries` are the ways to reach one device, from [`by_device`].
+    fn render_device(&self, entries: &[&Device], cx: &mut Context<Self>) -> AnyElement {
+        let device = selected(entries, self.protocols.get(&entries[0].name));
+        let protocols = (entries.len() > 1).then(|| self.render_protocols(entries, device, cx));
         let theme = cx.theme();
         let target = theme.drop_target;
         let outline = theme.accent_foreground;
         let dropped_on = device.id.clone();
         let chosen = device.clone();
-        let icon = platform::icon(device);
+        // Not every protocol tells what kind of device it is.
+        let icon = platform::icon(
+            entries
+                .iter()
+                .find(|d| d.kind != "unknown")
+                .unwrap_or(&device),
+        );
         let protocol = protocol_name(&device.protocol);
         let choosing = !self.dropped_files.is_empty();
         let blocked = device.problem.is_some();
-        let detail = if let Some(problem) = &device.problem {
-            format!("{protocol} · {problem}")
-        } else if choosing {
-            protocol.to_owned()
-        } else {
-            format!("{protocol} · Drop files here")
+        let hint = match &device.problem {
+            Some(problem) => problem,
+            None if choosing => "",
+            None => "Drop files here",
         };
+        // The protocol switch names the protocol already.
+        let detail = [if protocols.is_none() { protocol } else { "" }, hint]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
         card(cx)
             .px_3()
             .id(SharedString::from(format!("device-{}", device.id)))
@@ -313,12 +396,15 @@ impl Window {
                                     .font_semibold()
                                     .child(clipped("device-name", device.name.clone())),
                             )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(detail),
-                            ),
+                            .when(!detail.is_empty(), |view| {
+                                view.child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(detail),
+                                )
+                            })
+                            .children(protocols.map(|p| h_flex().mt_2().child(p))),
                     )
                     .child(
                         Button::new(SharedString::from(format!("choose-{}", device.id)))
@@ -354,5 +440,57 @@ mod tests {
         assert_eq!(time_left(541), "10 minutes");
         assert_eq!(time_left(61), "2 minutes");
         assert_eq!(time_left(5), "less than a minute");
+    }
+
+    fn device(id: &str, name: &str, protocol: &str) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            protocol: protocol.into(),
+            ..Device::default()
+        }
+    }
+
+    fn ids(devices: &[Device]) -> Vec<Vec<&str>> {
+        by_device(devices)
+            .iter()
+            .map(|entries| entries.iter().map(|d| d.id.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_device_on_both_protocols_is_one_card() {
+        let devices = [
+            device("a", "Galaxy", AIRDROP),
+            device("b", "MacBook", AIRDROP),
+            device("q", "Galaxy", QUICK_SHARE),
+        ];
+        assert_eq!(ids(&devices), [vec!["q", "a"], vec!["b"]]);
+    }
+
+    #[test]
+    fn entries_that_could_be_different_devices_stay_apart() {
+        let mut devices = vec![
+            device("1", "Galaxy", QUICK_SHARE),
+            device("2", "Galaxy", QUICK_SHARE),
+        ];
+        assert_eq!(ids(&devices), [["1"], ["2"]]);
+        devices.push(device("3", "Galaxy", AIRDROP));
+        assert_eq!(ids(&devices), [["1"], ["2"], ["3"]]);
+        let nameless = [device("1", "", QUICK_SHARE), device("2", "", AIRDROP)];
+        assert_eq!(ids(&nameless), [["1"], ["2"]]);
+    }
+
+    #[test]
+    fn the_choice_wins_and_otherwise_the_first_that_works() {
+        let mut quick_share = device("q", "Galaxy", QUICK_SHARE);
+        let airdrop = device("a", "Galaxy", AIRDROP);
+        assert_eq!(selected(&[&quick_share, &airdrop], None).id, "q");
+        quick_share.problem = Some("Out of reach".into());
+        let both = [&quick_share, &airdrop];
+        assert_eq!(selected(&both, None).id, "a");
+        assert_eq!(selected(&both, Some(&QUICK_SHARE.to_owned())).id, "q");
+        // The chosen protocol is gone.
+        assert_eq!(selected(&[&quick_share], Some(&AIRDROP.to_owned())).id, "q");
     }
 }

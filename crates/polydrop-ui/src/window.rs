@@ -28,6 +28,8 @@ pub struct Window {
     pub browser: Option<Browser>,
     /// Files dropped outside a device card, waiting for a recipient.
     pub dropped_files: Vec<PathBuf>,
+    /// How to send to a device that is listed for both protocols, by its name.
+    pub protocols: HashMap<String, String>,
     /// Open while the settings page is shown.
     pub settings: Option<Settings>,
     /// Why the service cannot be reached, which hides everything else.
@@ -71,6 +73,7 @@ impl Window {
             speeds: HashMap::new(),
             browser: None,
             dropped_files: Vec::new(),
+            protocols: HashMap::new(),
             settings: None,
             offline: Some("Connecting to the PolyDrop service.".into()),
             problem: None,

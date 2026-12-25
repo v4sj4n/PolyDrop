@@ -1,0 +1,28 @@
+#!/usr/bin/bash
+# Turns the AirDrop (AWDL) radio off once an AirDrop session has ended.
+#
+# omdrop-awdl leaves it on. The adapter then keeps leaving the Wi-Fi channel:
+# a scan took 16 seconds instead of 5, and replies on the network up to 180 ms.
+# These are the first steps omdrop-awdl's own sleep hook takes before every
+# suspend. The next AirDrop start turns the radio on again.
+#
+# Runs as root through polkit, takes no arguments and touches awdl0 only.
+set -u
+PATH=/usr/bin
+LIB=/usr/lib/omdrop
+IF=awdl0
+
+(( EUID == 0 )) || { echo "needs root" >&2; exit 2; }
+[[ -d /sys/class/net/$IF ]] || exit 0
+
+# A start turns the radio on and off by itself while it holds this lock. The
+# directory belongs to root, and without it nothing has started yet.
+if [[ -O /run/awdl-discoverable && ! -L /run/awdl-discoverable/start.lock ]]; then
+  exec 8>>/run/awdl-discoverable/start.lock || exit 3
+  flock -w 5 8 || { echo "AirDrop is starting" >&2; exit 3; }
+fi
+visible=$("$LIB/omdrop-discoverable" status --json) || exit 3
+[[ $visible == *'"visible":false'* ]] || { echo "AirDrop is in use" >&2; exit 3; }
+
+ip link set "$IF" down || exit 1
+exec timeout 8 python3 -I "$LIB/brcm_iovar.py" -i "$IF" set awdl 00000000 >/dev/null

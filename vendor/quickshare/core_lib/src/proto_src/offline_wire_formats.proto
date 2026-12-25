@@ -308,6 +308,14 @@ message BandwidthUpgradeNegotiationFrame {
 
     // An ack will be sent after the CLIENT_INTRODUCTION frame.
     optional bool supports_client_introduction_ack = 9;
+
+    // Accompanies UPGRADE_PATH_REQUEST events.
+    message UpgradePathRequest {
+      // Mediums the peer may open for us.
+      repeated Medium mediums = 1 [packed = true];
+      optional MediumMetadata medium_meta_data = 2;
+    }
+    optional UpgradePathRequest upgrade_path_request = 10;
   }
 
   // Accompanies CLIENT_INTRODUCTION events.

@@ -467,6 +467,17 @@ pub(crate) fn advertised_psm(adv: &[u8]) -> Option<u16> {
     LE_DYNAMIC_PSMS.contains(&psm).then_some(psm)
 }
 
+/// The classic Bluetooth address in a peer's full advertisement, which has it
+/// right after the endpoint info, all zeros when the peer keeps it to itself.
+#[cfg(target_os = "linux")]
+pub(crate) fn advertised_classic_address(adv: &[u8]) -> Option<[u8; 6]> {
+    parse_full_advertisement(adv)?;
+    let data = adv.get(8..)?;
+    let after_info = 9 + usize::from(*data.get(8)?);
+    let address = data.get(after_info..after_info + 6)?.try_into().ok()?;
+    (address != [0; 6]).then_some(address)
+}
+
 pub fn parse_full_advertisement(adv: &[u8]) -> Option<(String, u8)> {
     let hash = service_id_hash();
 
