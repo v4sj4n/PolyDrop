@@ -183,7 +183,7 @@ Two conclusions follow:
 
 Phase 3 gets its own design document.
 
-**The app and its service never run as root.** AirDrop depends on the separate radio helpers above, which do. PolyDrop adds one optional script of its own, `polydrop-radio-off`, which takes no arguments and turns the AirDrop radio off after a session.
+**The app and its service never run as root.** AirDrop depends on the separate radio helpers above, which do. PolyDrop adds three optional scripts of its own. Each checks its arguments against a fixed list and runs through polkit. `polydrop-radio-off` turns the AirDrop radio off after a session. `polydrop-radio-share` warms the radio up before one, and gives AirDrop most of the adapter's time while a file moves. `polydrop-channel-scan` asks for a scan of one Wi-Fi channel, to find a phone's own Wi-Fi sooner.
 
 ### Choosing the link
 
@@ -357,6 +357,7 @@ The author decided the first two. The others were rejected while drafting, and t
 *   **Pros**: mature on Linux, with proven file drop.
 *   **Cons**: a GTK app looks foreign on KDE and a Qt app on GNOME. Qt also needs bindings to work with Rust.
 *   **Reason for Rejection**: GPUI gives one look everywhere and is written in Rust. If file drop fails on Wayland at the start of milestone 2, switch to GTK before building more.
+*   **Later**: GNOME and KDE each got a native app beside the GPUI one: `crates/polydrop-gtk` (GTK 4, libadwaita) and `crates/polydrop-kde` (Kirigami, through CXX-Qt). Each looks at home on its own desktop, which answers the main objection. `crates/polydrop-client` holds the D-Bus client and the wording for all three.
 
 ## Risks
 
