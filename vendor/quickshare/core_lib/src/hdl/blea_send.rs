@@ -163,16 +163,29 @@ fn find_characteristic(peripheral: &Peripheral, uuid: Uuid) -> Option<Characteri
         .find(|c| c.uuid == uuid)
 }
 
+/// A deep queue on a slow radio delays the handoff. On the dedicated
+/// bootstrap path all payloads wait for TCP, so the queue can match the
+/// post-switch copy buffer without queuing any file bytes on Bluetooth.
+#[cfg(target_os = "linux")]
+pub(super) fn send_queue(bootstrap_only: bool) -> usize {
+    if bootstrap_only {
+        128 * 1024
+    } else {
+        16 * 1024
+    }
+}
+
 /// Connect to the peer discovery found at this address over classic Bluetooth,
 /// or over its L2CAP channel if it named no classic address.
 #[cfg(target_os = "linux")]
 pub async fn open_fast_by_address(
     address: &str,
+    bootstrap_only: bool,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<BleChannel, anyhow::Error> {
     if let Some(phone) = super::classic_address(address) {
         return tokio::select! {
-            r = super::open_rfcomm(phone) => r,
+            r = super::open_rfcomm(phone, send_queue(bootstrap_only)) => r,
             _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled while connecting")),
         };
     }
@@ -180,7 +193,7 @@ pub async fn open_fast_by_address(
     let (peripheral, psm) =
         found.ok_or_else(|| anyhow::anyhow!("{address} offers no L2CAP channel"))?;
     tokio::select! {
-        r = super::open_l2cap(peripheral, psm) => r,
+        r = super::open_l2cap(peripheral, psm, send_queue(bootstrap_only)) => r,
         _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled while connecting to {address}")),
     }
 }
@@ -209,7 +222,7 @@ pub async fn open_ble_by_address(
     // it: the PSM is only as current as the advertisement it came from.
     #[cfg(target_os = "linux")]
     if super::classic_address(address).is_some() || super::discovered_psm(address).is_some() {
-        match open_fast_by_address(address, cancel).await {
+        match open_fast_by_address(address, false, cancel).await {
             Ok(channel) => return Ok(channel),
             Err(e) if cancel.is_cancelled() => return Err(e),
             Err(e) => warn!("{INNER_NAME}: {e:#}; falling back to the GATT socket"),

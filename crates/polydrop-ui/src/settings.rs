@@ -11,8 +11,8 @@ use gpui_component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::browser::{Browser, Purpose};
-use crate::client::Action;
 use crate::window::{Window, card, clipped, heading};
+use polydrop_client::Action;
 
 /// Open while the settings page is shown.
 pub struct Settings {
@@ -130,7 +130,19 @@ impl Window {
                             .color(cx.theme().accent_foreground)
                             .checked(self.state.quick_share_enabled)
                             .on_change(cx.listener(|this, on: &bool, _, cx| this.act(Action::SetQuickShare(*on), cx)))))
-                    .child(note("Exchange files with Android phones on the same Wi-Fi. A large file to a phone on 2.4 GHz goes over the phone’s own Wi-Fi: this computer joins it for about 10 seconds, then returns to its network. Some phones protect the file there with that Wi-Fi’s password only. Turning Quick Share off hides this computer and stops its transfers.".into())),
+                    .child(note("Exchange files with Android phones on the same Wi-Fi. A large file to a phone on 2.4 GHz goes over the phone’s own Wi-Fi: this computer joins it for about 10 seconds, then returns to its network. Turning Quick Share off hides this computer and stops its transfers.".into())),
+            )
+            .child(
+                v_flex().gap_2()
+                    .child(h_flex().justify_between()
+                        .child(heading("Allow Wi-Fi-only protection on hotspots"))
+                        .child(Switch::new("allow-unencrypted-hotspot")
+                            .cursor_pointer()
+                            .accessibility_label("Allow Wi-Fi-only protection on hotspots")
+                            .color(cx.theme().accent_foreground)
+                            .checked(self.state.allow_unencrypted_hotspot)
+                            .on_change(cx.listener(|this, on: &bool, _, cx| this.act(Action::SetAllowUnencryptedHotspot(*on), cx)))))
+                    .child(note("If the phone offers a hotspot, allow it to use Wi-Fi protection alone. This reduces security. It does not force a hotspot or change LAN encryption.".into())),
             )
             .child(
                 v_flex().gap_2()
@@ -145,7 +157,7 @@ impl Window {
                                 .on_change(cx.listener(|this, on: &bool, _, cx| this.act(Action::SetAirDrop(*on), cx))))
                         }))
                     .child(note(self.state.airdrop_problem.clone().unwrap_or_else(||
-                        "Adds a separate 10-minute control for Apple devices. Starting AirDrop makes this Mac visible to everyone nearby and may slow Wi-Fi.".into()))),
+                        "Adds a separate 10-minute control for Apple devices. Starting AirDrop makes this Mac visible to everyone nearby and may slow Wi-Fi. Galaxy phones leave their Wi-Fi meanwhile, so use Quick Share for them.".into()))),
             )
             .child(
                 v_flex().gap_2().child(heading("Download folder")).child(

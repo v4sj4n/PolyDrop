@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use polydrop_dbus::{Device, QUICK_SHARE, TransferState};
 use rqs_lib::channel::{
-    ChannelAction, ChannelDirection, ChannelMessage, ProgressGate, TransferType, subscribe_progress,
+    ChannelAction, ChannelDirection, ChannelMessage, ProgressGate, SendRoute, TransferType,
+    subscribe_progress,
 };
 use rqs_lib::{
     DeviceType, EndpointInfo, OutboundPayload, RQS, SendInfo, State as EngineState, Visibility,
@@ -25,7 +26,7 @@ pub enum Event {
     TextOffered(String),
     /// The code to compare is known while the other person decides.
     Code(String, Option<String>),
-    Started(String),
+    Started(String, Option<SendRoute>),
     Progress(String, u64),
     Ended(String, TransferState, Vec<String>),
 }
@@ -47,6 +48,7 @@ impl QuickShare {
         // This scan can disturb Bluetooth mice and keyboards.
         engine.set_nearby_alerts(false);
         engine.set_device_name(config.device_name.clone());
+        rqs_lib::set_allow_unencrypted_hotspot(config.allow_unencrypted_hotspot);
 
         let messages = engine.message_sender.subscribe();
         let (outgoing, _) = engine.run().await.with_context(|| {
@@ -90,6 +92,10 @@ impl QuickShare {
 
     pub fn set_download_dir(&self, path: &Path) {
         self.engine.set_download_path(Some(path.to_owned()));
+    }
+
+    pub fn set_allow_unencrypted_hotspot(&self, allow: bool) {
+        rqs_lib::set_allow_unencrypted_hotspot(allow);
     }
 
     pub async fn send(&self, device_id: &str, device: &str, paths: Vec<String>) -> Result<()> {
@@ -259,7 +265,7 @@ fn message_event(message: ChannelMessage) -> Option<Event> {
             _ => Event::TextOffered(id),
         }),
         EngineState::SentIntroduction => Some(Event::Code(id, meta.pin_code)),
-        EngineState::SendingFiles => Some(Event::Started(id)),
+        EngineState::SendingFiles => Some(Event::Started(id, message.route)),
         EngineState::Finished => {
             let paths = match (message.rtype, meta.destination, meta.files) {
                 (Some(TransferType::Inbound), Some(folder), Some(files)) => files
@@ -280,6 +286,24 @@ fn message_event(message: ChannelMessage) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwards_actual_route_changes_after_acceptance() {
+        for route in [
+            SendRoute::JoiningHotspot,
+            SendRoute::WifiOnlyHotspot,
+            SendRoute::EncryptedHotspot,
+            SendRoute::Lan,
+        ] {
+            let event = message_event(ChannelMessage {
+                direction: ChannelDirection::LibToFront,
+                state: Some(EngineState::SendingFiles),
+                route: Some(route),
+                ..Default::default()
+            });
+            assert!(matches!(event,Some(Event::Started(_,Some(r))) if r == route));
+        }
+    }
 
     fn found(ip: &str) -> EndpointInfo {
         EndpointInfo {

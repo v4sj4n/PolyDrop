@@ -13,7 +13,7 @@
 //! in the middle of a transfer puts the computer back on its own network.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,15 +54,11 @@ const JOIN_BOUND: Duration = Duration::from_secs(10);
 /// straight from one that is under 5 seconds old, and scans again otherwise.
 const FRESH: Duration = Duration::from_secs(4);
 
-/// A scan that takes longer than this makes the shared network the faster way.
-/// They take 3 to 5 seconds; a stalled one, 16 and more.
-const SLOW_SCAN: Duration = Duration::from_secs(8);
-
 /// How long a measured scan says something about the next one.
 const MEASURED: Duration = Duration::from_secs(600);
 
 /// When the last scan of ours ended and how long it took.
-static LAST_SCAN: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
+static LAST_SCAN: Mutex<Option<(Instant, Duration, bool)>> = Mutex::new(None);
 
 /// How long to wait before asking for a scan again when NetworkManager has
 /// refused one. It does not say when it would allow the next.
@@ -73,6 +69,10 @@ const RETURN_BOUND: Duration = Duration::from_secs(20);
 
 /// The path D-Bus calls use for "none".
 const NONE: &str = "/";
+
+/// One owner from the first scan through restoration of the saved network.
+/// Otherwise a second send can accidentally remember the first hotspot as home.
+static RADIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// How many joins have this computer off its own network.
 static JOINS: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
@@ -111,11 +111,13 @@ pub struct JoinedAp {
     adapter: Adapter,
     active: OwnedObjectPath,
     away: Away,
+    radio: tokio::sync::MutexGuard<'static, ()>,
 }
 
 /// A Wi-Fi adapter and the saved network it was on.
 #[derive(Debug, Clone)]
 struct Adapter {
+    interface: String,
     device: OwnedObjectPath,
     before: Option<OwnedObjectPath>,
 }
@@ -151,9 +153,11 @@ async fn find_adapter(bus: &Connection) -> Result<Adapter, anyhow::Error> {
         {
             continue;
         }
+        let interface = device.get_property("Interface").await?;
         let active: OwnedObjectPath = device.get_property("ActiveConnection").await?;
         let Some(active) = some_path(active) else {
             return Ok(Adapter {
+                interface,
                 device: path,
                 before: None,
             });
@@ -161,6 +165,7 @@ async fn find_adapter(bus: &Connection) -> Result<Adapter, anyhow::Error> {
         let active = proxy(bus, active.as_str(), ACTIVE).await?;
         let before = active.get_property("Connection").await?;
         in_use.get_or_insert(Adapter {
+            interface,
             device: path,
             before: some_path(before),
         });
@@ -171,6 +176,9 @@ async fn find_adapter(bus: &Connection) -> Result<Adapter, anyhow::Error> {
 /// Whether this computer can join a phone's hotspot at all: NetworkManager is
 /// running and has a Wi-Fi adapter that is switched on.
 pub async fn can_join() -> bool {
+    if super::airdrop_active() || RADIO.try_lock().is_err() {
+        return false;
+    }
     let found = async { find_adapter(&Connection::system().await?).await };
     match found.await {
         Ok(_) => true,
@@ -186,8 +194,8 @@ type Settings<'a> = HashMap<&'a str, HashMap<&'a str, Variant<'a>>>;
 /// NetworkManager's name for the band of `mhz`, and the channel in it.
 fn band_and_channel(mhz: u32) -> Option<(&'static str, u32)> {
     match mhz {
-        2412..=2472 => Some(("bg", (mhz - 2407) / 5)),
-        5160..=5885 => Some(("a", (mhz - 5000) / 5)),
+        2412..=2472 if (mhz - 2407).is_multiple_of(5) => Some(("bg", (mhz - 2407) / 5)),
+        5160..=5885 if mhz.is_multiple_of(5) => Some(("a", (mhz - 5000) / 5)),
         _ => None,
     }
 }
@@ -206,9 +214,6 @@ fn settings<'a>(ssid: &'a str, password: &'a str, mhz: Option<u32>) -> Settings<
             "802-11-wireless",
             HashMap::from([
                 ("ssid", Variant::from(ssid.as_bytes())),
-                // Asks for the network by name, should the supplicant scan
-                // once more after all.
-                ("hidden", Variant::from(true)),
                 // Power saving off (NM_SETTING_WIRELESS_POWERSAVE_DISABLE).
                 ("powersave", Variant::from(2u32)),
             ]),
@@ -217,6 +222,8 @@ fn settings<'a>(ssid: &'a str, password: &'a str, mhz: Option<u32>) -> Settings<
             "802-11-wireless-security",
             HashMap::from([
                 ("key-mgmt", Variant::from("wpa-psk")),
+                ("proto", Variant::from(vec!["rsn"])),
+                ("pairwise", Variant::from(vec!["ccmp"])),
                 ("psk", Variant::from(password)),
             ]),
         ),
@@ -228,6 +235,7 @@ fn settings<'a>(ssid: &'a str, password: &'a str, mhz: Option<u32>) -> Settings<
                 // The phone's network leads nowhere, so a computer that is also
                 // on a cable keeps its route and its name servers.
                 ("never-default", Variant::from(true)),
+                ("ignore-auto-routes", Variant::from(true)),
                 ("ignore-auto-dns", Variant::from(true)),
                 ("dhcp-send-hostname", Variant::from(false)),
             ]),
@@ -237,7 +245,7 @@ fn settings<'a>(ssid: &'a str, password: &'a str, mhz: Option<u32>) -> Settings<
             HashMap::from([("method", Variant::from("disabled"))]),
         ),
     ]);
-    // Knowing the channel spares the adapter a scan of all the others.
+    // Constrain association. RequestScan itself only takes SSIDs.
     if let (Some((band, channel)), Some(wireless)) = (
         mhz.and_then(band_and_channel),
         settings.get_mut("802-11-wireless"),
@@ -254,19 +262,40 @@ fn settings<'a>(ssid: &'a str, password: &'a str, mhz: Option<u32>) -> Settings<
     settings
 }
 
-/// The access point called `ssid` in the adapter's current list.
+/// NetworkManager's LastSeen is in whole CLOCK_BOOTTIME seconds. Linux
+/// includes suspended time in /proc/uptime, just as that clock does.
+fn observation_age(last_seen: i32, now: Duration, fresh: Duration) -> Option<Duration> {
+    let age = now.checked_sub(Duration::from_secs(u64::try_from(last_seen).ok()?))?;
+    (age < fresh).then_some(age)
+}
+
 async fn visible(
     bus: &Connection,
     wireless: &Proxy<'_>,
     ssid: &str,
-) -> zbus::Result<Option<OwnedObjectPath>> {
+    mhz: Option<u32>,
+    fresh: Duration,
+) -> zbus::Result<Option<(OwnedObjectPath, Duration)>> {
     let points: Vec<OwnedObjectPath> = wireless.call("GetAllAccessPoints", &()).await?;
     for path in points {
         let point = proxy(bus, path.as_str(), ACCESS_POINT).await?;
-        // One can disappear between the list and the look.
-        match point.get_property::<Vec<u8>>("Ssid").await {
-            Ok(name) if name == ssid.as_bytes() => return Ok(Some(path)),
-            _ => {}
+        if point.get_property::<Vec<u8>>("Ssid").await.ok().as_deref() != Some(ssid.as_bytes()) {
+            continue;
+        }
+        if let Some(freq) = mhz.filter(|f| band_and_channel(*f).is_some()) {
+            if point.get_property::<u32>("Frequency").await.ok() != Some(freq) {
+                continue;
+            }
+        }
+        let Ok(last) = point.get_property::<i32>("LastSeen").await else {
+            continue;
+        };
+        let now = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .and_then(|n| Duration::try_from_secs_f64(n).ok());
+        if let Some(age) = now.and_then(|now| observation_age(last, now, fresh)) {
+            return Ok(Some((path, age)));
         }
     }
     Ok(None)
@@ -274,7 +303,7 @@ async fn visible(
 
 /// Whether AirDrop's radio is on. The adapter then divides its time, and scans
 /// that take 5 seconds without it take 16.
-fn sharing_with_airdrop() -> bool {
+pub(super) fn sharing_with_airdrop() -> bool {
     const IFF_UP: u32 = 1;
     std::fs::read_to_string("/sys/class/net/awdl0/flags")
         .ok()
@@ -282,112 +311,163 @@ fn sharing_with_airdrop() -> bool {
         .is_some_and(|flags| flags & IFF_UP != 0)
 }
 
-fn note_scan(took: Duration) {
-    // Says nothing about the scans once AirDrop is off again.
-    if sharing_with_airdrop() {
-        return;
-    }
+fn note_scan(took: Duration, awdl: bool) {
     if let Ok(mut last) = LAST_SCAN.lock() {
-        *last = Some((Instant::now(), took));
+        *last = Some((Instant::now(), took, awdl));
     }
 }
 
-fn last_scan() -> Option<Duration> {
-    let (at, took) = (*LAST_SCAN.lock().ok()?)?;
-    (at.elapsed() < MEASURED).then_some(took)
+pub(super) fn last_scan(awdl: bool) -> Option<Duration> {
+    let (at, took, sharing) = (*LAST_SCAN.lock().ok()?)?;
+    (at.elapsed() < MEASURED && sharing == awdl).then_some(took)
 }
 
-/// Whether finding a phone's hotspot would take longer than it saves.
-pub fn scans_are_slow() -> bool {
-    sharing_with_airdrop() || last_scan().is_some_and(|took| took > SLOW_SCAN)
-}
-
-/// Find out ahead of a send how long this computer's scans take, unless that is
-/// known. The computer stays on its network.
-pub async fn measure_scan() {
-    if last_scan().is_some() || sharing_with_airdrop() {
-        return;
+/// Keep the negotiated hotspot fresh across a long consent dialog. If
+/// the optional helper is unavailable or the phone has not started its AP
+/// after several probes, use NetworkManager's normal full scan.
+async fn channel_scan(interface: &str, mhz: u32) -> bool {
+    const HELPER: &str = "/usr/lib/polydrop/polydrop-channel-scan";
+    const POLICY: &str = "/usr/share/polkit-1/actions/io.github.v4sj4n.PolyDrop.ChannelScan.policy";
+    if !std::path::Path::new(HELPER).is_file() || !std::path::Path::new(POLICY).is_file() {
+        return false;
     }
-    let measured = async {
-        let bus = Connection::system().await?;
-        let adapter = find_adapter(&bus).await?;
-        let wireless = proxy(&bus, adapter.device.as_str(), WIRELESS).await?;
-        let properties = proxy(&bus, adapter.device.as_str(), PROPERTIES).await?;
-        let mut changes = properties.receive_signal("PropertiesChanged").await?;
-        let before: i64 = wireless.get_property("LastScan").await?;
-        let asked = Instant::now();
-        let options: HashMap<&str, Variant<'_>> = HashMap::new();
-        let () = wireless.call("RequestScan", &(&options,)).await?;
-        while changes.next().await.is_some() {
-            if wireless.get_property::<i64>("LastScan").await? != before {
-                note_scan(asked.elapsed());
-                break;
-            }
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new("/usr/bin/pkexec");
+    cmd.args([
+        "--disable-internal-agent",
+        HELPER,
+        interface,
+        &mhz.to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    matches!(tokio::time::timeout(Duration::from_millis(1300), cmd.status()).await, Ok(Ok(exit)) if exit.success())
+}
+
+async fn scan_complete(
+    wireless: &Proxy<'_>,
+    before: i64,
+    changes: &mut zbus::proxy::SignalStream<'_>,
+) -> Result<(), anyhow::Error> {
+    while changes.next().await.is_some() {
+        if wireless.get_property::<i64>("LastScan").await? != before {
+            return Ok(());
         }
-        Ok::<_, anyhow::Error>(asked.elapsed())
-    };
-    match measured.await {
-        Ok(took) => debug!("Direct link: a scan takes {:.1} s", took.as_secs_f32()),
-        Err(e) => debug!("Direct link: could not time a scan: {e:#}"),
     }
+    Err(anyhow!("NetworkManager went away"))
 }
 
 /// Scan until `ssid` has turned up and `accepted` has fired, and return its
 /// access point while the scan that saw it is still fresh.
 async fn find_network(
     bus: &Connection,
-    device: &OwnedObjectPath,
+    adapter: &Adapter,
     ssid: &str,
+    mhz: Option<u32>,
     accepted: &CancellationToken,
 ) -> Result<OwnedObjectPath, anyhow::Error> {
+    let device = &adapter.device;
     let wireless = proxy(bus, device.as_str(), WIRELESS).await?;
     // Listening before the first scan, so no end of one is missed.
     let properties = proxy(bus, device.as_str(), PROPERTIES).await?;
     let mut changes = properties.receive_signal("PropertiesChanged").await?;
     let options = HashMap::from([("ssids", Variant::from(vec![ssid.as_bytes().to_vec()]))]);
-    let mut seen: Option<(Instant, OwnedObjectPath)> = None;
+    let started = Instant::now();
+    let mut requests = 0u32;
+    let mut refused_count = 0u32;
+    let mut completions = 0u32;
+    let mut fresh = FRESH;
 
+    let mut quick = mhz.filter(|freq| band_and_channel(*freq).is_some());
+    let mut attempts = 0;
+    let mut refreshed = false;
+    let mut scanned = None;
     loop {
         let before: i64 = wireless.get_property("LastScan").await?;
+        if let Some((point, age)) = visible(bus, &wireless, ssid, mhz, fresh).await? {
+            let observed = Instant::now();
+            accepted.cancelled().await;
+            let lifetime = if quick.is_some() {
+                Duration::from_secs(3)
+            } else {
+                fresh
+            };
+            let refresh = quick.is_some()
+                && !refreshed
+                && scanned.is_some_and(|at: Instant| at.elapsed() > Duration::from_millis(500));
+            if !refresh && age + observed.elapsed() < lifetime {
+                return Ok(point);
+            }
+            // Refresh after a long wait without continuous background scans.
+            if !refreshed {
+                attempts = 0;
+                refreshed = true;
+            }
+            fresh = Duration::from_secs(3);
+        }
+        if let Some(freq) = quick {
+            if attempts < 3 {
+                if attempts > 0 {
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                }
+                attempts += 1;
+                let asked = Instant::now();
+                if channel_scan(&adapter.interface, freq).await {
+                    if let Ok(result) = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        scan_complete(&wireless, before, &mut changes),
+                    )
+                    .await
+                    {
+                        result?;
+                        scanned = Some(Instant::now());
+                        debug!(
+                            "Bandwidth upgrade: single-channel scan in {} ms",
+                            asked.elapsed().as_millis()
+                        );
+                        continue;
+                    }
+                }
+            }
+            quick = None;
+        }
+        fresh = FRESH;
+        let awdl = sharing_with_airdrop();
         let asked = Instant::now();
+        requests += 1;
         // Refused while another scan is running, which is just as good.
         let refused = wireless
             .call::<_, _, ()>("RequestScan", &(&options,))
             .await
             .is_err();
-        let scanned = async {
-            while let Some(_change) = changes.next().await {
-                if wireless.get_property::<i64>("LastScan").await? != before {
-                    return Ok(true);
-                }
-            }
-            Err(anyhow!("NetworkManager went away"))
-        };
+        if refused {
+            refused_count += 1;
+        }
+        debug!(
+            "Bandwidth upgrade: scan request #{requests} {} at {} ms (completions={completions}, refused={refused_count})",
+            if refused { "refused" } else { "accepted" },
+            started.elapsed().as_millis(),
+        );
         let ended = tokio::select! {
-            ended = scanned => ended?,
+            ended = scan_complete(&wireless, before, &mut changes) => { ended?; true },
             _ = tokio::time::sleep(REFUSED), if refused => false,
-            _ = accepted.cancelled(), if seen.is_some() => false,
         };
         if ended {
-            note_scan(asked.elapsed());
-            seen = visible(bus, &wireless, ssid)
-                .await?
-                .map(|point| (Instant::now(), point));
-            debug!(
-                "Bandwidth upgrade: a scan of {:.1} s {} {ssid}",
-                asked.elapsed().as_secs_f32(),
-                if seen.is_some() {
-                    "found"
-                } else {
-                    "did not find"
-                }
-            );
-        }
-        if accepted.is_cancelled() {
-            // Stale ones are dropped, so the wait above is for the scan alone.
-            if let Some((_, point)) = seen.take().filter(|(at, _)| at.elapsed() < FRESH) {
-                return Ok(point);
+            completions += 1;
+            if !refused {
+                // LastSeen is rounded to seconds and may describe the
+                // beginning of a long sweep. Only extend freshness for the
+                // sweep we requested, never for a refused scan or old cache.
+                let took = asked.elapsed();
+                fresh = FRESH.max(took.min(SEARCH_BOUND) + Duration::from_secs(1));
+                note_scan(took, awdl);
             }
+            debug!(
+                "Bandwidth upgrade: scan #{completions} finished in {} ms",
+                asked.elapsed().as_millis()
+            );
         }
     }
 }
@@ -452,22 +532,37 @@ pub async fn join(
     accepted: CancellationToken,
     cancel: CancellationToken,
 ) -> Result<JoinedAp, anyhow::Error> {
+    let radio = RADIO
+        .try_lock()
+        .map_err(|_| anyhow!("another hotspot is in use"))?;
+    if super::airdrop_active() {
+        return Err(anyhow!("AirDrop is using Wi-Fi"));
+    }
     // A connection of our own, because its end is what ends the join.
     let bus = Connection::system().await?;
     let adapter = find_adapter(&bus).await?;
     let settings = settings(ssid, password, mhz);
 
+    let join_started = Instant::now();
     let overdue = async {
         accepted.cancelled().await;
         tokio::time::sleep(SEARCH_BOUND).await;
     };
     let point = tokio::select! {
-        point = find_network(&bus, &adapter.device, ssid, &accepted) => point?,
-        _ = overdue => return Err(anyhow!("{ssid} did not turn up in a scan")),
+        point = find_network(&bus, &adapter, ssid, mhz, &accepted) => point?,
+        _ = overdue => return Err(anyhow!("peer hotspot did not turn up in a scan")),
         _ = cancel.cancelled() => return Err(anyhow!("the join was cancelled")),
     };
+    debug!(
+        "Bandwidth upgrade: peer hotspot visible after {} ms",
+        join_started.elapsed().as_millis()
+    );
 
+    if cancel.is_cancelled() || super::airdrop_active() {
+        return Err(anyhow!("the Wi-Fi adapter is no longer available"));
+    }
     let away = Away::new();
+    let assoc_started = Instant::now();
     let connected = async {
         let active = activate(&bus, &adapter.device, &point, &settings).await?;
         activated(&bus, &active).await?;
@@ -475,17 +570,24 @@ pub async fn join(
     };
     let outcome = tokio::select! {
         r = tokio::time::timeout(JOIN_BOUND, connected) => {
-            r.unwrap_or_else(|_| Err(anyhow!("could not join {ssid} in time")))
+            r.unwrap_or_else(|_| Err(anyhow!("could not join peer hotspot in time")))
         }
         _ = cancel.cancelled() => Err(anyhow!("the join was cancelled")),
     };
     match outcome {
-        Ok(active) => Ok(JoinedAp {
-            bus,
-            adapter,
-            active,
-            away,
-        }),
+        Ok(active) => {
+            debug!(
+                "Bandwidth upgrade: hotspot associated and addressed in {} ms",
+                assoc_started.elapsed().as_millis()
+            );
+            Ok(JoinedAp {
+                bus,
+                adapter,
+                active,
+                away,
+                radio,
+            })
+        }
         Err(e) => {
             go_back(&bus, &adapter).await;
             Err(e)
@@ -500,6 +602,7 @@ pub async fn wifi_disconnect(joined: JoinedAp) {
         adapter,
         active,
         away,
+        radio: _radio,
     } = joined;
     let current = async {
         let device = proxy(&bus, adapter.device.as_str(), DEVICE).await?;
@@ -538,13 +641,45 @@ async fn go_back(bus: &Connection, adapter: &Adapter) {
     }
 }
 
-/// Whether an interface holds an address on the same /24 as `gateway`. The join
-/// has waited for the address already, so there is nothing left to wait for.
-pub async fn wait_for_route(gateway: Ipv4Addr) -> bool {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .iter()
-        .any(|i| matches!(i.ip(), IpAddr::V4(ip) if ip.octets()[..3] == gateway.octets()[..3]))
+fn peer_on_link(local: Ipv4Addr, mask: Ipv4Addr, peer: Ipv4Addr) -> bool {
+    let mask = u32::from(mask);
+    let network = u32::from(local) & mask;
+    let addr = u32::from(peer);
+    mask != 0
+        && local != peer
+        && addr & mask == network
+        && addr != network
+        && addr != (network | !mask)
+}
+
+impl JoinedAp {
+    /// Never resolve a peer-supplied hostname or send the introduction via
+    /// another adapter, even when two networks use the same private subnet.
+    pub(super) fn socket_for(
+        &self,
+        gateway: Ipv4Addr,
+    ) -> Result<tokio::net::TcpSocket, anyhow::Error> {
+        let name = &self.adapter.interface;
+        let interfaces = if_addrs::get_if_addrs()?;
+        if interfaces.iter().any(|i| i.ip() == gateway) {
+            return Err(anyhow!("hotspot gateway is a local address"));
+        }
+        let local = interfaces
+            .iter()
+            .find_map(|i| match &i.addr {
+                if_addrs::IfAddr::V4(v4)
+                    if i.name == *name && peer_on_link(v4.ip, v4.netmask, gateway) =>
+                {
+                    Some(v4.ip)
+                }
+                _ => None,
+            })
+            .ok_or_else(|| anyhow!("hotspot gateway is not on the joined interface"))?;
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket2::SockRef::from(&socket).bind_device(Some(name.as_bytes()))?;
+        socket.bind((local, 0).into())?;
+        Ok(socket)
+    }
 }
 
 #[cfg(test)]
@@ -577,5 +712,32 @@ mod tests {
         let path = |p: &str| OwnedObjectPath::try_from(p).unwrap();
         assert_eq!(some_path(path("/")), None);
         assert_eq!(some_path(path("/a/1")), Some(path("/a/1")));
+    }
+
+    #[test]
+    fn stale_and_unknown_access_points_do_not_skip_scanning() {
+        let now = Duration::from_millis(123_250);
+        assert_eq!(
+            observation_age(123, now, FRESH),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(observation_age(119, now, FRESH), None);
+        assert_eq!(observation_age(-1, now, FRESH), None);
+        assert_eq!(observation_age(124, now, FRESH), None);
+        let sweep = Duration::from_secs(18);
+        assert!(observation_age(106, now, FRESH).is_none());
+        assert!(observation_age(106, now, sweep).is_some());
+        assert!(observation_age(105, now, sweep).is_none());
+    }
+
+    #[test]
+    fn gateway_must_be_a_peer_on_the_actual_subnet() {
+        let local = Ipv4Addr::new(192, 168, 49, 10);
+        let mask = Ipv4Addr::new(255, 255, 255, 240);
+        let allowed = |last| peer_on_link(local, mask, Ipv4Addr::new(192, 168, 49, last));
+        assert!(allowed(1));
+        for byte in [0, 10, 15, 16, 255] {
+            assert!(!allowed(byte));
+        }
     }
 }

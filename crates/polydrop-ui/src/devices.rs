@@ -1,7 +1,5 @@
 //! The visibility control and the list of nearby devices.
 
-mod platform;
-
 use gpui::{
     AnyElement, Context, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
     SharedString, Styled, div, prelude::FluentBuilder, px, rgb, svg,
@@ -9,81 +7,20 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
 use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
-use polydrop_dbus::{AIRDROP, Device, QUICK_SHARE, protocol_name};
+use polydrop_client::{
+    Action, Platform, SHOW_SECONDS, by_device, empty_hint, now, selected, time_left,
+};
+use polydrop_dbus::{Device, protocol_name};
 
 use crate::browser::{Browser, Purpose};
-use crate::client::Action;
 use crate::theme::{AQUA, PANEL, PANEL_DETAIL, PANEL_TEXT};
-use crate::window::{Window, card, clipped, heading, now};
+use crate::window::{Window, card, clipped, heading};
 
-const SHOW_SECONDS: u32 = 10 * 60;
-
-fn time_left(seconds: u64) -> String {
-    match seconds.div_ceil(60) {
-        0 | 1 => "less than a minute".into(),
-        minutes => format!("{minutes} minutes"),
+fn platform_icon(device: &Device) -> Icon {
+    match Platform::of(device).svg() {
+        Some(data) => Icon::default().data(data),
+        None => Icon::new(IconName::MonitorSmartphone),
     }
-}
-
-/// What to show while no device is listed: a title and how to get one.
-fn empty_hint(quick_share: bool, airdrop: bool) -> (&'static str, &'static str) {
-    match (quick_share, airdrop) {
-        (true, false) => (
-            "Looking for devices…",
-            "On your phone, open Quick Share and set visibility to Everyone. \
-             Use the same Wi-Fi network on both devices.",
-        ),
-        (true, true) => (
-            "Looking for devices…",
-            "Android: open Quick Share, set visibility to Everyone and use the same Wi-Fi. \
-             Apple: start AirDrop above and set the device to Everyone for 10 Minutes.",
-        ),
-        (false, true) => (
-            "No devices yet",
-            "Start AirDrop above, then set the other device to Everyone for 10 Minutes.",
-        ),
-        (false, false) => (
-            "Sharing is off",
-            "Turn on Quick Share or AirDrop in Settings.",
-        ),
-    }
-}
-
-/// The listed devices, with the entries of one device put together: one entry,
-/// or its Quick Share entry and then its AirDrop entry.
-///
-/// Only the name tells that two entries are one device. When more than one
-/// device could be meant, every entry stays on its own.
-fn by_device(devices: &[Device]) -> Vec<Vec<&Device>> {
-    let only = |name: &str, protocol: &str| {
-        let mut found = devices
-            .iter()
-            .filter(|d| d.name == name && d.protocol == protocol);
-        found.next().filter(|_| found.next().is_none())
-    };
-    let mut cards: Vec<Vec<&Device>> = Vec::new();
-    for device in devices {
-        if cards.iter().flatten().any(|d| d.id == device.id) {
-            continue;
-        }
-        let both = (only(&device.name, QUICK_SHARE), only(&device.name, AIRDROP));
-        cards.push(match both {
-            (Some(quick_share), Some(airdrop)) if !device.name.is_empty() => {
-                vec![quick_share, airdrop]
-            }
-            _ => vec![device],
-        });
-    }
-    cards
-}
-
-/// The entry to send with: the user's choice, or else the first that works.
-fn selected<'a>(entries: &[&'a Device], choice: Option<&String>) -> &'a Device {
-    entries
-        .iter()
-        .find(|d| choice == Some(&d.protocol))
-        .or_else(|| entries.iter().find(|d| d.problem.is_none()))
-        .unwrap_or(&entries[0])
 }
 
 fn device_icon(icon: Icon, size: f32, cx: &gpui::App) -> impl IntoElement + use<> {
@@ -347,7 +284,7 @@ impl Window {
         let dropped_on = device.id.clone();
         let chosen = device.clone();
         // Not every protocol tells what kind of device it is.
-        let icon = platform::icon(
+        let icon = platform_icon(
             entries
                 .iter()
                 .find(|d| d.kind != "unknown")
@@ -427,70 +364,5 @@ impl Window {
                     ),
             )
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn time_is_rounded_up() {
-        assert_eq!(time_left(600), "10 minutes");
-        assert_eq!(time_left(541), "10 minutes");
-        assert_eq!(time_left(61), "2 minutes");
-        assert_eq!(time_left(5), "less than a minute");
-    }
-
-    fn device(id: &str, name: &str, protocol: &str) -> Device {
-        Device {
-            id: id.into(),
-            name: name.into(),
-            protocol: protocol.into(),
-            ..Device::default()
-        }
-    }
-
-    fn ids(devices: &[Device]) -> Vec<Vec<&str>> {
-        by_device(devices)
-            .iter()
-            .map(|entries| entries.iter().map(|d| d.id.as_str()).collect())
-            .collect()
-    }
-
-    #[test]
-    fn a_device_on_both_protocols_is_one_card() {
-        let devices = [
-            device("a", "Galaxy", AIRDROP),
-            device("b", "MacBook", AIRDROP),
-            device("q", "Galaxy", QUICK_SHARE),
-        ];
-        assert_eq!(ids(&devices), [vec!["q", "a"], vec!["b"]]);
-    }
-
-    #[test]
-    fn entries_that_could_be_different_devices_stay_apart() {
-        let mut devices = vec![
-            device("1", "Galaxy", QUICK_SHARE),
-            device("2", "Galaxy", QUICK_SHARE),
-        ];
-        assert_eq!(ids(&devices), [["1"], ["2"]]);
-        devices.push(device("3", "Galaxy", AIRDROP));
-        assert_eq!(ids(&devices), [["1"], ["2"], ["3"]]);
-        let nameless = [device("1", "", QUICK_SHARE), device("2", "", AIRDROP)];
-        assert_eq!(ids(&nameless), [["1"], ["2"]]);
-    }
-
-    #[test]
-    fn the_choice_wins_and_otherwise_the_first_that_works() {
-        let mut quick_share = device("q", "Galaxy", QUICK_SHARE);
-        let airdrop = device("a", "Galaxy", AIRDROP);
-        assert_eq!(selected(&[&quick_share, &airdrop], None).id, "q");
-        quick_share.problem = Some("Out of reach".into());
-        let both = [&quick_share, &airdrop];
-        assert_eq!(selected(&both, None).id, "a");
-        assert_eq!(selected(&both, Some(&QUICK_SHARE.to_owned())).id, "q");
-        // The chosen protocol is gone.
-        assert_eq!(selected(&[&quick_share], Some(&AIRDROP.to_owned())).id, "q");
     }
 }

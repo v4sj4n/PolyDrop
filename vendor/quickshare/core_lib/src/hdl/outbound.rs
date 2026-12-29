@@ -27,16 +27,15 @@ use crate::location_nearby_connections::connection_response_frame::ResponseStatu
 use crate::location_nearby_connections::payload_transfer_frame::{
     payload_header, PacketType, PayloadChunk, PayloadHeader,
 };
-use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
+use crate::location_nearby_connections::{OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::securegcm::{
-    ukey2_message, DeviceToDeviceMessage, GcmMetadata, Type, Ukey2Alert, Ukey2ClientFinished,
-    Ukey2ClientInit, Ukey2HandshakeCipher, Ukey2Message, Ukey2ServerInit,
+    ukey2_message, DeviceToDeviceMessage, Ukey2Alert, Ukey2ClientFinished, Ukey2ClientInit,
+    Ukey2HandshakeCipher, Ukey2Message, Ukey2ServerInit,
 };
 use crate::securemessage::{
-    EcP256PublicKey, EncScheme, GenericPublicKey, Header, HeaderAndBody, PublicKeyType,
-    SecureMessage, SigScheme,
+    EcP256PublicKey, GenericPublicKey, HeaderAndBody, PublicKeyType, SecureMessage,
 };
 use crate::sharing_nearby::{
     file_metadata, paired_key_result_frame, text_metadata, FileMetadata, IntroductionFrame,
@@ -87,7 +86,7 @@ const HOTSPOT_OFFER_BOUND: Duration = Duration::from_secs(20);
 /// disables the whole upgrade path rather than half of it.
 /// False where the upgrade is not implemented, so the medium list stays honest:
 /// only a build that can actually join a hotspot announces that it can.
-fn send_wifi_upgrade_enabled() -> bool {
+pub(super) fn send_wifi_upgrade_enabled() -> bool {
     #[cfg(all(
         feature = "experimental",
         any(target_os = "windows", target_os = "linux")
@@ -102,6 +101,73 @@ fn send_wifi_upgrade_enabled() -> bool {
     {
         false
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeEncryptionPolicy {
+    Encrypted,
+    AllowUnencryptedHotspot,
+    VerifyEncryptedHotspot,
+}
+
+/// Decides whether to accept an offered upgrade path without silently
+/// disabling `SecureMessage` encryption. Shared LAN upgrades never disable
+/// encryption; hotspot upgrades only do so when explicitly allowed by setting.
+fn upgrade_encryption_policy(
+    is_lan: bool,
+    peer_supports_disabling_encryption: bool,
+    allow_unencrypted_hotspot: bool,
+) -> UpgradeEncryptionPolicy {
+    if is_lan || !peer_supports_disabling_encryption {
+        UpgradeEncryptionPolicy::Encrypted
+    } else if allow_unencrypted_hotspot {
+        UpgradeEncryptionPolicy::AllowUnencryptedHotspot
+    } else {
+        UpgradeEncryptionPolicy::VerifyEncryptedHotspot
+    }
+}
+
+#[cfg(all(
+    feature = "experimental",
+    any(target_os = "windows", target_os = "linux")
+))]
+fn upgrade_address(ip: std::net::Ipv4Addr, port: i32) -> Option<(std::net::Ipv4Addr, u16)> {
+    let port = u16::try_from(port).ok()?;
+    (port != 0
+        && !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+        && ip.octets()[0] != 0
+        && ip.octets()[0] < 224)
+        .then_some((ip, port))
+}
+
+/// Allowlisted log summary of a bandwidth upgrade frame so credentials, SSIDs,
+/// gateways, PINs, and device names never reach logs.
+pub(super) fn describe_bwu_frame(
+    bun: &location_nearby_connections::BandwidthUpgradeNegotiationFrame,
+) -> String {
+    let event = bun.event_type();
+    let Some(info) = &bun.upgrade_path_info else {
+        return format!(
+            "event={event:?} has_intro={} has_ack={}",
+            bun.client_introduction.is_some(),
+            bun.client_introduction_ack.is_some()
+        );
+    };
+    let freq = info
+        .wifi_hotspot_credentials
+        .as_ref()
+        .and_then(|c| c.frequency);
+    format!(
+        "event={event:?} medium={:?} freq={freq:?} has_hotspot={} has_lan={} has_wifi_direct={} disable_enc={:?} intro_ack={:?}",
+        info.medium(),
+        info.wifi_hotspot_credentials.is_some(),
+        info.wifi_lan_socket.is_some(),
+        info.wifi_direct_credentials.is_some(),
+        info.supports_disabling_encryption,
+        info.supports_client_introduction_ack,
+    )
 }
 
 /// Everything the bandwidth upgrade does on the new socket once it is connected,
@@ -121,6 +187,7 @@ async fn introduce_over_upgraded_socket(
     mut socket: tokio::net::TcpStream,
     endpoint_id: String,
     unencrypted: bool,
+    expect_ack: bool,
     upgrade_tx: tokio::sync::mpsc::UnboundedSender<tokio::net::TcpStream>,
 ) -> Result<(), anyhow::Error> {
     use crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::{
@@ -148,54 +215,31 @@ async fn introduce_over_upgraded_socket(
             ..Default::default()
         }),
     };
-    let data = intro.encode_to_vec();
-    socket.write_all(&(data.len() as u32).to_be_bytes()).await?;
+    let mut data = Vec::with_capacity(4 + intro.encoded_len());
+    data.extend_from_slice(&(intro.encoded_len() as u32).to_be_bytes());
+    intro.encode(&mut data)?;
     socket.write_all(&data).await?;
-    socket.flush().await?;
     info!("Bandwidth upgrade: sent CLIENT_INTRODUCTION");
-
-    // No timeout: this runs in the upgrade task, which ends when the transfer
-    // does, and a peer that closes the socket ends the read. The transfer
-    // carries on over BLE meanwhile.
-    let mut len_buf = [0u8; 4];
-    socket.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > SANE_FRAME_LENGTH as usize {
-        return Err(anyhow!("insane ack frame length {len}"));
+    // Without this capability the next bytes on the new socket belong to
+    // the encrypted session. Consuming them as an ACK loses a sequence.
+    if expect_ack {
+        let len = socket.read_u32().await?;
+        if !(1..=4096).contains(&len) {
+            return Err(anyhow!("invalid introduction ACK length {len}"));
+        }
+        let mut frame = vec![0u8; len as usize];
+        socket.read_exact(&mut frame).await?;
+        let ack = OfflineFrame::decode(&*frame)?;
+        let event = ack.v1.as_ref()
+            .filter(|v| ack.version() == location_nearby_connections::offline_frame::Version::V1
+                && v.r#type() == location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation)
+            .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
+            .map(|bun| bun.event_type());
+        if event != Some(EventType::ClientIntroductionAck) {
+            return Err(anyhow!("peer did not acknowledge the introduction"));
+        }
+        info!("Bandwidth upgrade: got CLIENT_INTRODUCTION_ACK");
     }
-    let mut frame = vec![0u8; len];
-    socket.read_exact(&mut frame).await?;
-
-    // Check what came back, rather than assuming.
-    //
-    // This used to log "got CLIENT_INTRODUCTION_ACK" on the strength of having
-    // read *some* frame, which made the log worse than useless: it asserted the
-    // peer had accepted the new medium when nothing had been decoded. The peer's
-    // own record of the same transfer said the opposite -
-    // "physicalConnectionClosed() for medium WIFI_HOTSPOT with no corresponding
-    // EstablishedConnection that was previously opened", active medium still BLE,
-    // 98304 bytes received and not one of them over WiFi.
-    //
-    // An upgrade that is not acknowledged must fail here. Failing leaves
-    // `join_ready` false, so the switch never fires and the transfer finishes
-    // over BLE - slow, but a slow transfer is a transfer.
-    let ack = location_nearby_connections::OfflineFrame::decode(&*frame)
-        .map_err(|e| anyhow!("peer's reply on the upgraded socket was not a frame: {e}"))?;
-    let event = ack
-        .v1
-        .as_ref()
-        .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
-        .map(|bun| bun.event_type());
-    if event
-        != Some(
-            location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::ClientIntroductionAck,
-        )
-    {
-        return Err(anyhow!(
-            "peer did not acknowledge the introduction; it replied with {event:?}"
-        ));
-    }
-    info!("Bandwidth upgrade: got CLIENT_INTRODUCTION_ACK");
 
     if upgrade_tx.send(socket).is_err() {
         return Err(anyhow!("transport gone, cannot adopt the upgraded socket"));
@@ -224,6 +268,8 @@ pub struct UpgradeOver {
 /// `tokio::net::TcpStream`.
 #[derive(Debug)]
 pub struct OutboundRequest<S> {
+    #[cfg(test)]
+    pub(super) benchmark_plain_payload: bool,
     endpoint_id: [u8; 4],
     /// Write half only; reading happens in a task. See `frame_reader`.
     socket: tokio::io::WriteHalf<S>,
@@ -273,6 +319,12 @@ pub struct OutboundRequest<S> {
         any(target_os = "windows", target_os = "linux")
     ))]
     switched: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// When the files began to go out over the shared network, if they did.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    shared_since: Option<std::time::Instant>,
+    /// True only when this send started directly over the shared LAN TCP link.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    measure_shared_speed: bool,
     /// Set once the stream has moved onto an upgraded (WiFi) socket, so the
     /// send loop stops waiting for one and proceeds.
     #[cfg(all(
@@ -280,36 +332,28 @@ pub struct OutboundRequest<S> {
         any(target_os = "windows", target_os = "linux")
     ))]
     upgraded: bool,
-    /// Whether the peer's upgrade offer allows running the upgraded channel
-    /// without encryption (`supports_disabling_encryption`).
     #[cfg(all(
         feature = "experimental",
         any(target_os = "windows", target_os = "linux")
     ))]
-    upgrade_unencrypted: bool,
-    /// Frames go out and come in as plain `OfflineFrame`s, without the
-    /// UKEY2 encryption around them.
-    ///
-    /// Set when the stream moves onto an upgraded channel whose offer allowed
-    /// it. The phone decides that on its own: a Pixel offering
-    /// `supports_disabling_encryption: true` runs the new channel as plain
-    /// WIFI_HOTSPOT even when our CLIENT_INTRODUCTION says false ("ignoring wire
-    /// CLIENT_INTRODUCTION.supportsDisablingEncryption=false ... using local
-    /// intent true"). Encrypted frames sent there were each discarded as an
-    /// "invalid OfflineFrame", so the file stopped at the bytes BLE had carried
-    /// while we reported the transfer finished. Google's own client turns
-    /// encryption off in the same case.
+    hotspot: bool,
+    /// Fixed when we start joining. Later offers must not change the mode
+    /// of a socket that has already sent its CLIENT_INTRODUCTION.
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    upgrade_policy: UpgradeEncryptionPolicy,
+    /// A matching authenticated ACK proves the upgraded peer retained UKEY2.
+    probe: Option<u32>,
+    /// Only set for an explicitly permitted, negotiated hotspot.
     unencrypted: bool,
-    /// Set by the background join task once it has joined the peer's AP,
-    /// connected, introduced itself and handed the socket to the transport - the
-    /// point at which LAST_WRITE_TO_PRIOR_CHANNEL should go out. An *event*, not
-    /// a deadline: it fires whenever the (variable-length) WiFi association
-    /// finishes, and the send loop keeps streaming over BLE until it does.
+    /// The TCP introduction and Bluetooth LAST_WRITE can arrive in either order.
     #[cfg(all(
         feature = "experimental",
         any(target_os = "windows", target_os = "linux")
     ))]
-    join_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join_ready: tokio_util::sync::CancellationToken,
     /// Whether an upgrade attempt is already running, so a repeated offer (or a
     /// per-file nudge) doesn't start a second one. Covers both upgrade kinds:
     /// joining the peer's AP (WIFI_HOTSPOT) and a direct LAN connect
@@ -325,7 +369,7 @@ pub struct OutboundRequest<S> {
         feature = "experimental",
         any(target_os = "windows", target_os = "linux")
     ))]
-    join_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join_failed: tokio_util::sync::CancellationToken,
     /// The peer's AP, once the WIFI_HOTSPOT join has actually associated to it;
     /// written by the join task. Cleanup disconnects exactly this. It used to be
     /// a flag set when the join *started*, so a transfer that never joined
@@ -389,6 +433,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         let frames = crate::hdl::spawn_frame_reader(reader, SANE_FRAME_LENGTH as usize);
 
         Self {
+            #[cfg(test)]
+            benchmark_plain_payload: false,
             endpoint_id,
             socket: writer,
             frames,
@@ -444,13 +490,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 feature = "experimental",
                 any(target_os = "windows", target_os = "linux")
             ))]
-            upgrade_unencrypted: false,
-            unencrypted: false,
+            hotspot: false,
             #[cfg(all(
                 feature = "experimental",
                 any(target_os = "windows", target_os = "linux")
             ))]
-            join_ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            upgrade_policy: UpgradeEncryptionPolicy::Encrypted,
+            probe: None,
+            unencrypted: false,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            shared_since: None,
+            #[cfg(all(feature = "experimental", target_os = "linux"))]
+            measure_shared_speed: false,
+            #[cfg(all(
+                feature = "experimental",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            join_ready: Default::default(),
             #[cfg(all(
                 feature = "experimental",
                 any(target_os = "windows", target_os = "linux")
@@ -505,6 +561,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         self.upgrade_tx = Some(upgrade_tx);
         self.switch_tx = Some(switch_tx);
         self.switched = Some(switched);
+    }
+
+    /// Record whether this outbound transfer runs directly over the shared LAN
+    /// so completion timing cannot mistake a BLE-only send for router speed.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    pub fn set_measure_shared_speed(&mut self, measure: bool) {
+        self.measure_shared_speed = measure;
     }
 
     /// Use smaller payload chunks, for a transport where writing one takes long
@@ -595,7 +658,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
             // Both branches are channel receives, so both are cancel-safe.
             frame = self.frames.recv() => {
                 match frame {
-                    Some(frame_data) => self.handle_frame(frame_data).await?,
+                    Some(frame_data) => self.handle_frame(frame_data?).await?,
                     // Closing the connection once everything is sent is a
                     // hang-up too, just without the DISCONNECTION frame.
                     None if hang_up_deadline.is_some() => {
@@ -668,7 +731,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 // mid-send are keepalives and acks rather than consent frames,
                 // so it does not actually re-enter - but the compiler cannot
                 // know that and needs the indirection to size the future.
-                Ok(frame_data) => Box::pin(self.handle_frame(frame_data)).await?,
+                Ok(frame_data) => Box::pin(self.handle_frame(frame_data?)).await?,
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(()),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     return Err(anyhow!(std::io::Error::from(
@@ -701,7 +764,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
             tokio::select! {
                 frame = self.frames.recv() => {
                     return match frame {
-                        Some(frame_data) => Box::pin(self.handle_frame(frame_data)).await,
+                        Some(frame_data) => Box::pin(self.handle_frame(frame_data?)).await,
                         None => Err(anyhow!(std::io::Error::from(
                             std::io::ErrorKind::UnexpectedEof
                         ))),
@@ -766,13 +829,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
             }
             _ => {
                 debug!("Handling SecureMessage frame");
-                // Print the bytes when this fails. A protobuf error here says
-                // only that what arrived was not a SecureMessage; it cannot say
-                // what it was instead, and the answer has twice been "something
-                // from a lower layer that should never have reached us". The
-                // first bytes identify it immediately - 0x0A starts a real
-                // SecureMessage, 0x08 is a multiplex control body, 0x00 is a
-                // length prefix read at the wrong offset.
                 let smsg = match SecureMessage::decode(&*frame_data) {
                     Ok(m) => m,
                     Err(e) => {
@@ -787,6 +843,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                         if let Ok(plain) =
                             location_nearby_connections::OfflineFrame::decode(&*frame_data)
                         {
+                            // Android may have queued this control before
+                            // encryption was active. Never dispatch plaintext
+                            // as session data or count it as a probe response.
+                            if frame_data.len() <= 24 && plain.v1.as_ref().is_some_and(|v|
+                                plain.version() == location_nearby_connections::offline_frame::Version::V1
+                                && v.r#type() == location_nearby_connections::v1_frame::FrameType::KeepAlive
+                                && v.keep_alive.is_some())
+                            {
+                                debug!("Ignoring a plaintext keepalive during an encrypted session");
+                                return Ok(());
+                            }
                             if plain.v1.as_ref().and_then(|v| v.r#type).map(|t| {
                                 t == location_nearby_connections::v1_frame::FrameType::Disconnection
                                     as i32
@@ -797,11 +864,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                                 return Err(anyhow!(crate::errors::AppError::NotAnError));
                             }
                         }
-                        error!(
-                            "Frame is not a SecureMessage ({e}); {} B beginning {:02x?}",
-                            frame_data.len(),
-                            &frame_data[..frame_data.len().min(32)]
-                        );
+                        error!("Invalid secure frame ({e}), {} bytes", frame_data.len());
                         return Err(e.into());
                     }
                 };
@@ -815,7 +878,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
     fn medium_metadata(&self) -> location_nearby_connections::MediumMetadata {
         location_nearby_connections::MediumMetadata {
             supports_5_ghz: Some(true),
-            supports_6_ghz: Some(true),
+            // 6 GHz networks take WPA3 only, and the Linux join speaks WPA2. A
+            // phone that opened one there would be out of reach.
+            supports_6_ghz: Some(cfg!(not(target_os = "linux"))),
             // Which end of each direct link we can be: the one that joins the
             // network the peer opens.
             medium_role: self.upgrade_over.hotspot.then_some(
@@ -1016,7 +1081,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         let v1_frame = frame
             .v1
             .as_ref()
-            .ok_or_else(|| anyhow!("Missing required fields"))?;
+            .ok_or_else(|| anyhow!("Missing required fields: offline.v1"))?;
 
         if v1_frame.r#type() != location_nearby_connections::v1_frame::FrameType::ConnectionResponse
         {
@@ -1056,13 +1121,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
 
         let header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
 
-        let msg_data = header_and_body.body;
+        let mut msg_data = header_and_body.body;
         let key = self.state.decrypt_key.as_ref().unwrap();
 
         let decrypted =
-            crate::hdl::aes256_cbc_decrypt(key, header_and_body.header.iv(), &msg_data)?;
+            crate::hdl::aes256_cbc_decrypt(key, header_and_body.header.iv(), &mut msg_data)?;
 
-        let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
+        let d2d_msg = DeviceToDeviceMessage::decode(decrypted)?;
 
         let seq = self.get_client_seq_inc().await;
         if d2d_msg.sequence_number() != seq {
@@ -1086,23 +1151,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         let v1_frame = offline
             .v1
             .as_ref()
-            .ok_or_else(|| anyhow!("Missing required fields"))?;
+            .ok_or_else(|| anyhow!("Missing required fields: offline.v1"))?;
         match v1_frame.r#type() {
             location_nearby_connections::v1_frame::FrameType::PayloadTransfer => {
                 trace!("Received FrameType::PayloadTransfer");
                 let payload_transfer = v1_frame
                     .payload_transfer
                     .as_ref()
-                    .ok_or_else(|| anyhow!("Missing required fields"))?;
+                    .ok_or_else(|| anyhow!("Missing required fields: payload_transfer"))?;
+
+                if payload_transfer.packet_type() == PacketType::Control {
+                    let event = payload_transfer.control_message.as_ref().map(|m| m.event());
+                    let offset = payload_transfer
+                        .control_message
+                        .as_ref()
+                        .and_then(|m| m.offset);
+                    debug!("Received PayloadTransfer CONTROL: event={event:?} offset={offset:?}");
+                    if let Some(
+                        location_nearby_connections::payload_transfer_frame::control_message::EventType::PayloadCanceled,
+                    ) = event
+                    {
+                        self.update_state(
+                            |e| {
+                                e.state = State::Cancelled;
+                            },
+                            true,
+                        )
+                        .await;
+                        return Err(anyhow!(crate::errors::AppError::NotAnError));
+                    }
+                    if let Some(
+                        location_nearby_connections::payload_transfer_frame::control_message::EventType::PayloadError,
+                    ) = event
+                    {
+                        self.update_state(
+                            |e| {
+                                e.state = State::Disconnected;
+                            },
+                            true,
+                        )
+                        .await;
+                        return Err(anyhow!("Peer reported PAYLOAD_ERROR"));
+                    }
+                    // PAYLOAD_RECEIVED_ACK or unknown control event: do not abort the transfer.
+                    return Ok(());
+                }
 
                 let header = payload_transfer
                     .payload_header
                     .as_ref()
-                    .ok_or_else(|| anyhow!("Missing required fields"))?;
+                    .ok_or_else(|| anyhow!("Missing required fields: payload_header"))?;
                 let chunk = payload_transfer
                     .payload_chunk
                     .as_ref()
-                    .ok_or_else(|| anyhow!("Missing required fields"))?;
+                    .ok_or_else(|| anyhow!("Missing required fields: payload_chunk"))?;
 
                 match header.r#type() {
                     payload_header::PayloadType::Bytes => {
@@ -1136,8 +1238,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                trace!("Sending keepalive");
-                self.send_keepalive().await?;
+                if let Some(ka) = &v1_frame.keep_alive {
+                    if !ka.ack() {
+                        self.encrypt_and_send(&super::keep_alive(true, ka.seq_num))
+                            .await?;
+                    } else if !self.unencrypted && self.probe.is_some() && self.probe == ka.seq_num
+                    {
+                        self.probe = None;
+                    }
+                }
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeRetry => {
                 info!(
@@ -1159,175 +1268,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
-                // Log only, for now. Sending over BLE is stuck at ~20 KB/s and
-                // will hit the same ~1 MB indication-timeout wall the receive
-                // path did, so an upgrade matters here as much as it did there -
-                // but the roles are reversed. Receiving, we host the medium and
-                // push UPGRADE_PATH_AVAILABLE. Sending, the *phone* is the
-                // server, so it offers and we would have to join its network,
-                // which on Windows means WlanConnect rather than tethering.
-                //
-                // Whether it offers at all, and on which medium, decides the
-                // shape of that work - so record it before writing any.
                 info!(
-                    "Bandwidth upgrade: peer sent {:?}",
-                    v1_frame.bandwidth_upgrade_negotiation
+                    "Bandwidth upgrade: peer sent {}",
+                    v1_frame
+                        .bandwidth_upgrade_negotiation
+                        .as_ref()
+                        .map(describe_bwu_frame)
+                        .unwrap_or_else(|| "none".to_owned())
                 );
 
-                // The peer is hosting a medium and has given us the details to
-                // reach it. Two shapes, and we prefer the first:
-                //
-                //   WIFI_LAN    - the phone is on the same LAN as us and offers a
-                //                 socket at its LAN address (e.g. 192.168.1.13:
-                //                 58571). We already route to it over Ethernet,
-                //                 so there is no network to join - just a second
-                //                 TCP connection. This is the case that used to
-                //                 stall: the handler only knew about hotspot
-                //                 credentials, so it ignored the LAN offer and
-                //                 kept re-sending UPGRADE_PATH_REQUEST, which the
-                //                 phone rejected ("failed to process
-                //                 UPGRADE_PATH_REQUEST", "Upgrade in progress")
-                //                 while the transfer sat on BLE forever.
-                //
-                //   WIFI_HOTSPOT - with WiFi off the phone brings up its own AP
-                //                 (192.168.49.1, the standard Android P2P gateway)
-                //                 and offers it; we associate to that AP first,
-                //                 then connect. It needed to see WIFI_HOTSPOT in
-                //                 the negotiated set, which it did not until we
-                //                 started answering BandwidthUpgradeRetry.
-                //
-                // Opt-in (see the request block above). Whichever finishes first
-                // wins: if the upgrade lands we switch; if the file finishes
-                // first, cleanup_upgrade stops it - no size threshold, the
-                // events decide.
-                #[cfg(all(feature = "experimental", any(target_os = "windows", target_os = "linux")))]
-                if let Some(info) = v1_frame
-                    .bandwidth_upgrade_negotiation
-                    .as_ref()
-                    .filter(|bun| {
-                        bun.event_type()
-                            == location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::UpgradePathAvailable
-                    })
-                    .and_then(|bun| bun.upgrade_path_info.as_ref())
-                {
-                    if send_wifi_upgrade_enabled() {
-                        // Agree with the peer's choice in our introduction; it
-                        // applies it either way (see `unencrypted`).
-                        self.upgrade_unencrypted = info.supports_disabling_encryption();
-                        let lan = info.wifi_lan_socket.as_ref().and_then(|s| {
-                            let ip = s.ip_address();
-                            // A port that doesn't fit is a bad offer, not one
-                            // to wrap round to some other port.
-                            let port = u16::try_from(s.wifi_port?).ok()?;
-                            (ip.len() == 4).then(|| {
-                                (std::net::Ipv4Addr::new(ip[0], ip[1], ip[2], ip[3]), port)
-                            })
-                        });
-                        if let Some((ip, port)) = lan {
-                            self.spawn_lan_upgrade(ip, port);
-                        } else if let Some(creds) = info.wifi_hotspot_credentials.clone() {
-                            self.spawn_join(creds);
-                        }
-                    }
-                }
-
-                // The peer has finished with the old channel and is waiting for
-                // us to release it before using the new socket. Same exchange as
-                // the receive path, because hosting the medium puts us in the
-                // same role regardless of who is sending the file.
                 #[cfg(all(
                     feature = "experimental",
                     any(target_os = "windows", target_os = "linux")
                 ))]
-                {
-                    let is_last_write = v1_frame
-                        .bandwidth_upgrade_negotiation
-                        .as_ref()
-                        .map(|bun| {
-                            bun.event_type()
-                                == location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::LastWriteToPriorChannel
-                        })
-                        .unwrap_or(false);
-                    if is_last_write && !self.upgraded {
-                        // The peer is done writing to the old channel. Answer on
-                        // that channel, say our own last word on it, and move.
-                        //
-                        // We do not get a SAFE_TO_CLOSE back. As the side that
-                        // *joined* the upgraded medium we are the client, and
-                        // the peer treats the old channel as finished once it
-                        // has our SAFE_TO_CLOSE. Waiting for one - which this
-                        // code did - deadlocks: the peer waits for us to start
-                        // using the new medium, we wait for a frame it will
-                        // never send, and about nine seconds later it gives up
-                        // and sends a plaintext DISCONNECTION
-                        // (08 01 12 08 08 06 3a 04 08 00 10 00). That was
-                        // measured three times out of three.
-                        //
-                        // SAFE_TO_CLOSE is the last thing we may put on this
-                        // channel. Not one frame more.
-                        //
-                        // The name is literal: it tells the peer it may close
-                        // the prior channel, and the peer does so immediately.
-                        // A LAST_WRITE sent after it - which this code did, for
-                        // protocol tidiness - lands on a channel that is already
-                        // going away and comes back as
-                        // "EndpointManager received an invalid OfflineFrame ...
-                        // invalid tag (zero)" 119 ms after the peer logs
-                        // "process BANDWIDTH_UPGRADE_NEGOTIATION frame event
-                        // type:SAFE_TO_CLOSE_PRIOR_CHANNEL". The peer then stops
-                        // reading, and every such transfer stalls at exactly the
-                        // 98304 bytes BLE had already delivered.
-                        //
-                        // We owe no LAST_WRITE of our own here. As the side that
-                        // joined the upgraded medium we are the client: the peer
-                        // announces it is done with the old channel, we
-                        // acknowledge, and the channel is finished.
-                        info!(
-                            "Bandwidth upgrade: peer sent LAST_WRITE_TO_PRIOR_CHANNEL; answering"
-                        );
-                        if let Err(e) = self.send_safe_to_close_prior_channel().await {
-                            warn!("send_safe_to_close_prior_channel failed: {e}");
-                        }
-                        // Only move if there is something to move onto. The
-                        // peer's LAST_WRITE can only follow our
-                        // CLIENT_INTRODUCTION, which only happens once the join
-                        // has landed, so this should always hold - but splicing
-                        // onto a socket that does not exist would strand the
-                        // transfer on a channel both sides have just finished
-                        // with, and that is worth being explicit about.
-                        if self.switch_tx.is_some()
-                            && self.join_ready.load(std::sync::atomic::Ordering::Relaxed)
-                        {
-                            self.switch_to_upgraded_medium().await?;
-                        } else {
-                            warn!(
-                                "Bandwidth upgrade: peer released the prior channel before the \
-                                 join was ready; staying on the current medium"
-                            );
-                        }
+                if let Some(bun) = &v1_frame.bandwidth_upgrade_negotiation {
+                    use location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType;
+                    if self.upgrade_tx.is_none() || self.upgraded || !send_wifi_upgrade_enabled() {
+                        return Ok(());
                     }
-
-                    // The peer hosts and has released the old channel - this is
-                    // the answer to the LAST_WRITE we sent after joining its AP.
-                    // The switch happens here and not a moment earlier: moving
-                    // the stream before the old channel is released is what hung
-                    // the receive path.
-                    let is_safe_to_close = v1_frame
-                        .bandwidth_upgrade_negotiation
-                        .as_ref()
-                        .map(|bun| {
-                            bun.event_type()
-                                == location_nearby_connections::bandwidth_upgrade_negotiation_frame::EventType::SafeToClosePriorChannel
-                        })
-                        .unwrap_or(false);
-                    // Both sides have now said their last word on the old
-                    // channel, so it is released and the stream can move. This
-                    // is the switch point, and the only one.
-                    // `switch_tx` is cleared when an upgrade is abandoned, so a
-                    // late answer cannot splice a stream that has moved on.
-                    if is_safe_to_close && !self.upgraded && self.switch_tx.is_some() {
-                        info!("Bandwidth upgrade: peer released the prior channel; switching");
-                        self.switch_to_upgraded_medium().await?;
+                    match bun.event_type() {
+                        EventType::UpgradePathAvailable if !self.join_started => {
+                            if let Some(info) = bun.upgrade_path_info.as_ref() {
+                                self.start_upgrade(info);
+                            }
+                        }
+                        EventType::LastWriteToPriorChannel | EventType::SafeToClosePriorChannel
+                            if self.join_started =>
+                        {
+                            // Wait for the other socket before releasing the old
+                            // one, even if LAST_WRITE raced the introduction ACK.
+                            self.wait_for_socket().await?;
+                            if bun.event_type() == EventType::LastWriteToPriorChannel {
+                                self.send_safe_to_close_prior_channel().await?;
+                            }
+                            self.switch_to_upgraded_medium().await?;
+                        }
+                        EventType::UpgradeFailure => self.join_failed.cancel(),
+                        _ => {}
                     }
                 }
             }
@@ -1339,7 +1316,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 return Err(anyhow!(crate::errors::AppError::NotAnError));
             }
             _ => {
-                error!("Unhandled offline frame encrypted: {:?}", offline);
+                error!(
+                    "Unhandled offline frame encrypted: type={:?}",
+                    offline.v1.as_ref().and_then(|v| v.r#type)
+                );
             }
         }
 
@@ -1364,6 +1344,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         } else {
             State::Disconnected
         };
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        if let (State::Finished, Some(since), Some(meta)) =
+            (&state, self.shared_since, &self.state.transfer_metadata)
+        {
+            if let Some(phone) = &meta.source {
+                crate::hdl::note_shared_speed(&phone.name, meta.total_bytes, since.elapsed());
+            }
+        }
         self.update_state(
             |e| {
                 e.state = state;
@@ -1380,7 +1368,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         let v1_frame = frame
             .v1
             .as_ref()
-            .ok_or_else(|| anyhow!("Missing required fields"))?;
+            .ok_or_else(|| anyhow!("Missing required fields: sharing.v1"))?;
 
         if v1_frame.r#type() == sharing_nearby::v1_frame::FrameType::Cancel {
             info!("Transfer canceled");
@@ -1643,7 +1631,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
 
         match v1_frame.connection_response.as_ref().unwrap().status() {
             sharing_nearby::connection_response_frame::Status::Accept => {
+                #[cfg(test)]
+                if self.benchmark_plain_payload {
+                    self.unencrypted = true;
+                }
                 info!("State is now State::SendingFiles");
+                // Only an explicit LAN TCP send measures shared-network speed.
+                #[cfg(all(feature = "experimental", target_os = "linux"))]
+                if self.measure_shared_speed && self.switch_tx.is_none() {
+                    self.shared_since = Some(std::time::Instant::now());
+                }
                 #[cfg(all(
                     feature = "experimental",
                     any(target_os = "windows", target_os = "linux")
@@ -1699,6 +1696,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                     let _ = self.send_upgrade_path_request().await;
                 }
 
+                // With a LAN route, Bluetooth only bootstraps the hotspot.
+                // Hold all files locally until the upgrade succeeds so falling
+                // back cannot resend a completed file or its empty end marker.
+                #[cfg(all(
+                    feature = "experimental",
+                    any(target_os = "windows", target_os = "linux")
+                ))]
+                if self.upgrade_over.hotspot && !self.upgrade_over.lan && !self.upgraded {
+                    self.wait_for_direct_link().await?;
+                }
+
                 let ids: Vec<i64> = self.state.transferred_files.keys().cloned().collect();
                 info!("We are sending: {:?}", ids);
                 let mut ids_iter = ids.into_iter();
@@ -1752,7 +1760,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                         feature = "experimental",
                         any(target_os = "windows", target_os = "linux")
                     ))]
-                    if self.chunk_size < 512 * 1024
+                    if self.upgrade_tx.is_some()
+                        && self.chunk_size < 512 * 1024
                         && !self.upgraded
                         && !self.join_started
                         && send_wifi_upgrade_enabled()
@@ -1792,19 +1801,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                         // servicing frames, which is also how the event we are
                         // waiting for - the peer's LAST_WRITE - arrives.
                         //
-                        // No deadline. The peer sent LAST_WRITE within a second
-                        // of the introduction in every capture, and if it never
-                        // does, its own transfer timeout ends the session with a
-                        // real error rather than this side inventing one.
+                        // A vanished peer must not hold the adapter forever.
                         #[cfg(all(
                             feature = "experimental",
                             any(target_os = "windows", target_os = "linux")
                         ))]
-                        while self.join_ready.load(std::sync::atomic::Ordering::Relaxed)
+                        while self.join_ready.is_cancelled()
                             && !self.upgraded
                             && self.switch_tx.is_some()
                         {
-                            self.await_next_frame().await?;
+                            tokio::time::timeout(Duration::from_secs(15), self.await_next_frame())
+                                .await??;
                         }
 
                         #[cfg(all(
@@ -1813,7 +1820,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                         ))]
                         if self.upgrade_over.hotspot
                             && !self.upgraded
-                            && (self.join_failed.load(std::sync::atomic::Ordering::Relaxed)
+                            && (self.join_failed.is_cancelled()
                                 || !self.join_started && tokio::time::Instant::now() > offer_due)
                         {
                             if !self.upgrade_over.lan {
@@ -1829,81 +1836,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                         let tp_elapsed = tp_last.elapsed();
                         if tp_elapsed >= std::time::Duration::from_secs(5) {
                             info!(
-                                "Send throughput: {:.0} KB/s",
+                                "Send throughput: {:.0} KiB/s",
                                 tp_bytes as f64 / 1024.0 / tp_elapsed.as_secs_f64()
                             );
                             tp_bytes = 0;
                             tp_last = std::time::Instant::now();
                         }
 
-                        // Workaround to limit scope of the immutable borrow on self
-                        let (curr_state, buffer, bytes_read) = {
-                            let curr_state = match self.state.transferred_files.get(&current) {
-                                Some(s) => s,
-                                None => break,
-                            };
-
-                            info!("> Currently sending {:?}", curr_state.file_url);
-                            if curr_state.bytes_transferred == curr_state.total_size {
-                                debug!("File {current} finished");
-                                self.update_state(
-                                    |e| {
-                                        e.transferred_files.remove(&current);
-                                    },
-                                    false,
-                                )
-                                .await;
-                                break;
-                            }
-
-                            if curr_state.file.is_none() {
-                                warn!("File {current} is none");
-                                break;
-                            }
-
-                            // Read no further than the size the peer was told:
-                            // a file that grew since then is sent as it was
-                            // announced. One that shrank would otherwise read 0
-                            // bytes forever and never reach `total_size`.
-                            let remaining = curr_state.total_size - curr_state.bytes_transferred;
-                            let want = remaining.min(self.chunk_size as i64) as usize;
-                            let mut buffer = vec![0u8; want];
-                            let bytes_read = curr_state.file.as_ref().unwrap().read(&mut buffer)?;
-                            if bytes_read == 0 {
-                                return Err(anyhow!(
-                                    "{:?} shrank while sending: {} of {} bytes read",
-                                    curr_state.file_url,
-                                    curr_state.bytes_transferred,
-                                    curr_state.total_size
-                                ));
-                            }
-
-                            (
-                                InternalFileInfo {
-                                    file_url: curr_state.file_url.clone(),
-                                    bytes_transferred: curr_state.bytes_transferred,
-                                    total_size: curr_state.total_size,
-                                    file: None,
-                                    ..Default::default()
-                                },
-                                buffer,
-                                bytes_read,
-                            )
-                        };
-
+                        let curr_state = self
+                            .state
+                            .transferred_files
+                            .get(&current)
+                            .ok_or_else(|| anyhow!("missing file for payload"))?;
+                        let offset = curr_state.bytes_transferred;
+                        let total = curr_state.total_size;
+                        // Limit reads to what we announced. A zero-length file
+                        // still needs its final, empty chunk.
+                        let want = (total - offset).min(self.chunk_size as i64) as usize;
+                        let mut buffer = vec![0; want];
+                        let bytes_read = curr_state
+                            .file
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("file not open"))?
+                            .read(&mut buffer)?;
+                        if bytes_read == 0 && want != 0 {
+                            return Err(anyhow!(
+                                "file shrank while sending: {offset} of {total} bytes read"
+                            ));
+                        }
+                        buffer.truncate(bytes_read);
                         tp_bytes += bytes_read as u64;
-                        let sending_buffer = buffer[..bytes_read].to_vec();
-                        info!(
-                            "> File ready: {bytes_read} bytes && {} && left to send: {} with current offset: {}",
-                            sending_buffer.len(),
-                            curr_state.total_size - curr_state.bytes_transferred,
-							curr_state.bytes_transferred
-                        );
-
                         let payload_header = PayloadHeader {
                             id: Some(current),
                             r#type: Some(payload_header::PayloadType::File.into()),
-                            total_size: Some(curr_state.total_size),
+                            total_size: Some(total),
                             is_sensitive: Some(false),
                             file_name: curr_state
                                 .file_url
@@ -1911,75 +1877,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                                 .map(|name| name.to_string_lossy().into_owned()),
                             ..Default::default()
                         };
-
-                        let wrapper = location_nearby_connections::OfflineFrame {
-							version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-							v1: Some(location_nearby_connections::V1Frame {
-								r#type: Some(
-									location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
-								),
-								payload_transfer: Some(PayloadTransferFrame {
-									packet_type: Some(PacketType::Data.into()),
-									payload_chunk: Some(PayloadChunk {
-										offset: Some(curr_state.bytes_transferred),
-										flags: Some(0),
-										body: Some(buffer[..bytes_read].to_vec()),
-									}),
-									payload_header: Some(payload_header.clone()),
-									..Default::default()
-								}),
-								..Default::default()
-							}),
-						};
-
-                        self.encrypt_and_send(&wrapper).await?;
-                        // Every chunk updates the progress board; see
-                        // channel::PROGRESS for why it isn't broadcast.
-                        self.update_state(
-                            |e| {
-                                if let Some(mu) = e.transferred_files.get_mut(&current) {
-                                    mu.bytes_transferred += bytes_read as i64;
-                                }
-
-                                if let Some(tmd) = e.transfer_metadata.as_mut() {
-                                    tmd.ack_bytes += bytes_read as u64;
-                                }
-                            },
-                            false,
-                        )
-                        .await;
-                        self.publish_progress();
-
-                        // If we just sent the last bytes of the file, mark it as finished
-                        if curr_state.bytes_transferred + bytes_read as i64 == curr_state.total_size
-                        {
-                            debug!(
-                                "File {current} finished, curr offset: {} over total: {}",
-                                curr_state.bytes_transferred + bytes_read as i64,
-                                curr_state.total_size
-                            );
-
-                            let wrapper = location_nearby_connections::OfflineFrame {
-								version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-								v1: Some(location_nearby_connections::V1Frame {
-									r#type: Some(
-										location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
-									),
-									payload_transfer: Some(PayloadTransferFrame {
-										packet_type: Some(PacketType::Data.into()),
-										payload_chunk: Some(PayloadChunk {
-											offset: Some(curr_state.total_size),
-											flags: Some(1), // lastChunk
-											body: Some(vec![]),
-										}),
-										payload_header: Some(payload_header),
-										..Default::default()
-									}),
-									..Default::default()
-								}),
-							};
-
-                            self.encrypt_and_send(&wrapper).await?;
+                        let mut frame = OfflineFrame {
+                            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+                            v1: Some(location_nearby_connections::V1Frame {
+                                r#type: Some(location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into()),
+                                payload_transfer: Some(PayloadTransferFrame {
+                                    packet_type: Some(PacketType::Data.into()),
+                                    payload_header: Some(payload_header),
+                                    payload_chunk: Some(PayloadChunk {
+                                        offset: Some(offset),
+                                        flags: Some(0),
+                                        body: Some(buffer),
+                                    }),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            }),
+                        };
+                        if bytes_read != 0 {
+                            self.encrypt_and_send(&frame).await?;
+                            if let Some(file) = self.state.transferred_files.get_mut(&current) {
+                                file.bytes_transferred += bytes_read as i64;
+                            }
+                            if let Some(meta) = self.state.transfer_metadata.as_mut() {
+                                meta.ack_bytes += bytes_read as u64;
+                            }
+                            self.publish_progress();
+                        }
+                        if offset + bytes_read as i64 == total {
+                            let transfer = frame
+                                .v1
+                                .as_mut()
+                                .unwrap()
+                                .payload_transfer
+                                .as_mut()
+                                .unwrap();
+                            transfer.payload_chunk = Some(PayloadChunk {
+                                offset: Some(total),
+                                flags: Some(1),
+                                body: Some(vec![]),
+                            });
+                            self.encrypt_and_send(&frame).await?;
+                            self.state.transferred_files.remove(&current);
                             break;
                         }
                     }
@@ -2169,7 +2108,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         )
         .await;
 
-        info!("Pin code: {:?}", self.state.pin_code);
+        info!("Pin code ready: {}", self.state.pin_code.is_some());
 
         Ok(())
     }
@@ -2258,114 +2197,95 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
-        let plaintext = frame.encode_to_vec();
-        // See `unencrypted`: on such a channel the frame goes out as it is.
         if self.unencrypted {
-            return self.send_frame(plaintext).await;
+            return self.send_frame(frame.encode_to_vec()).await;
         }
-        let seq = self.get_server_seq_inc().await;
-
-        // What we actually put on the wire, in order, with its sequence number.
-        //
-        // The peer discards our first encrypted frame with "Protocol message
-        // contained an invalid tag (zero)" and then rejects the next one for an
-        // incorrect sequence number, three milliseconds after it flips the
-        // channel to encrypted. Both halves of that are statements about bytes
-        // and ordering, and until now this side had no record of either - every
-        // conclusion about what we sent has been inferred. This makes it
-        // observable.
-        debug!(
-            "encrypt_and_send: seq {seq}, type {:?}, {} B plaintext beginning {:02x?}",
-            frame.v1.as_ref().and_then(|v| v.r#type),
-            plaintext.len(),
-            &plaintext[..plaintext.len().min(16)]
-        );
-
-        let d2d_msg = DeviceToDeviceMessage {
-            sequence_number: Some(seq),
-            message: Some(plaintext),
-        };
-
-        let key = self.state.encrypt_key.as_ref().unwrap();
-        let msg_data = d2d_msg.encode_to_vec();
-        let iv = gen_random(16);
-
-        let encrypted = crate::hdl::aes256_cbc_encrypt(key, &iv, &msg_data)?;
-
-        let hb = HeaderAndBody {
-            body: encrypted,
-            header: Header {
-                encryption_scheme: EncScheme::Aes256Cbc.into(),
-                signature_scheme: SigScheme::HmacSha256.into(),
-                iv: Some(iv),
-                public_metadata: Some(
-                    GcmMetadata {
-                        r#type: Type::DeviceToDeviceMessage.into(),
-                        version: Some(1),
-                    }
-                    .encode_to_vec(),
-                ),
-                ..Default::default()
-            },
-        };
-
-        let mut hmac = HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-        hmac.update(&hb.encode_to_vec());
-        let result = hmac.finalize();
-
-        let smsg = SecureMessage {
-            header_and_body: hb.encode_to_vec(),
-            signature: result.into_bytes().to_vec(),
-        };
-
-        self.send_frame(smsg.encode_to_vec()).await?;
-
-        Ok(())
+        self.get_server_seq_inc().await;
+        let wire = super::crypto::secure_frame(&self.state, frame)?;
+        self.write_frame(&wire).await
     }
 
-    /// Start joining the peer's AP *in the background*, so the send loop keeps
-    /// streaming over BLE while the (slow, variable) WiFi association runs.
-    ///
-    /// The task does everything up to and including CLIENT_INTRODUCTION - all
-    /// raw socket / WiFi work that needs no encryption state - then hands the
-    /// socket to the transport and sets `join_ready`. The main loop watches that
-    /// flag and sends LAST_WRITE itself (which needs the encrypted BLE channel),
-    /// so the whole thing is event-driven: nothing waits on a fixed timer, and a
-    /// slow join simply upgrades later rather than being abandoned.
-    ///
-    /// This path associates the WiFi adapter to the peer's AP, and records it in
-    /// `joined_ap` once it has: cleanup will disconnect it afterwards. The
-    /// WIFI_LAN sibling (`spawn_lan_upgrade`) does not.
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    fn start_upgrade(
+        &mut self,
+        info: &location_nearby_connections::bandwidth_upgrade_negotiation_frame::UpgradePathInfo,
+    ) {
+        let ack = info.supports_client_introduction_ack();
+        match (
+            info.medium(),
+            &info.wifi_lan_socket,
+            &info.wifi_hotspot_credentials,
+        ) {
+            (Medium::WifiLan, Some(lan), None) if self.upgrade_over.lan => {
+                let Ok(ip) = <[u8; 4]>::try_from(lan.ip_address()) else {
+                    return;
+                };
+                let Some((ip, port)) = upgrade_address(ip.into(), lan.wifi_port()) else {
+                    return;
+                };
+                self.hotspot = false;
+                self.upgrade_policy = UpgradeEncryptionPolicy::Encrypted;
+                self.spawn_lan_upgrade(ip, port, ack);
+            }
+            (Medium::WifiHotspot, None, Some(creds)) if self.upgrade_over.hotspot => {
+                let Some((gateway, port)) = creds
+                    .gateway()
+                    .parse()
+                    .ok()
+                    .and_then(|ip| upgrade_address(ip, creds.port()))
+                else {
+                    self.join_failed.cancel();
+                    return;
+                };
+                let ssid = creds.ssid();
+                let password = creds.password();
+                if !(1..=32).contains(&ssid.len())
+                    || !(8..=63).contains(&password.len())
+                    || ssid.contains('\0')
+                    || password.contains('\0')
+                {
+                    self.join_failed.cancel();
+                    return;
+                }
+                self.hotspot = true;
+                self.upgrade_policy = upgrade_encryption_policy(
+                    false,
+                    info.supports_disabling_encryption(),
+                    crate::allow_unencrypted_hotspot(),
+                );
+                self.spawn_join(
+                    ssid.into(),
+                    password.into(),
+                    u32::try_from(creds.frequency()).ok(),
+                    (gateway, port),
+                    ack,
+                );
+            }
+            _ => debug!("Ignoring ambiguous or unadvertised upgrade path"),
+        }
+    }
+
     #[cfg(all(
         feature = "experimental",
         any(target_os = "windows", target_os = "linux")
     ))]
     fn spawn_join(
         &mut self,
-        creds: crate::location_nearby_connections::bandwidth_upgrade_negotiation_frame::upgrade_path_info::WifiHotspotCredentials,
+        ssid: String,
+        password: String,
+        mhz: Option<u32>,
+        address: (std::net::Ipv4Addr, u16),
+        expect_ack: bool,
     ) {
-        if self.join_started {
-            return;
-        }
         let Some(upgrade_tx) = self.upgrade_tx.clone() else {
             return;
         };
-        let (Some(ssid), Some(password)) = (creds.ssid.clone(), creds.password.clone()) else {
-            warn!("Bandwidth upgrade: peer offered a hotspot with no credentials");
-            return;
-        };
-        let Ok(port) = u16::try_from(creds.port()) else {
-            warn!(
-                "Bandwidth upgrade: peer offered a hotspot on port {}",
-                creds.port()
-            );
-            return;
-        };
         self.join_started = true;
-        let gateway = creds.gateway().to_string();
-        let mhz = u32::try_from(creds.frequency()).ok();
         let endpoint_id = String::from_utf8_lossy(&self.endpoint_id).to_string();
-        let unencrypted = self.upgrade_unencrypted;
+        let unencrypted = self.upgrade_policy == UpgradeEncryptionPolicy::AllowUnencryptedHotspot;
         let ready = self.join_ready.clone();
         let failed = self.join_failed.clone();
         let joined_ap = self.joined_ap.clone();
@@ -2373,7 +2293,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         let accepted = self.accepted.clone();
 
         self.join_handle = Some(tokio::spawn(async move {
-            info!("Bandwidth upgrade: joining the peer's network {ssid} (background)");
+            info!("Bandwidth upgrade: joining the peer's hotspot (background)");
             // Not raced against `cancel`: the join watches it itself and ends
             // promptly, and it must get to record a network it did join, or
             // nothing would ever leave it.
@@ -2384,47 +2304,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                 },
                 Err(e) => {
                     warn!("Bandwidth upgrade: join failed, staying on BLE: {e}");
-                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    failed.cancel();
                     return;
                 }
             }
 
             let run = async {
-                // Association is not addressing: wait for a DHCP lease on the
-                // peer's subnet before connecting, or the connect has no route
-                // and hangs.
-                if let Ok(gw) = gateway.parse::<std::net::Ipv4Addr>() {
-                    if crate::hdl::wait_for_route(gw).await {
-                        info!("Bandwidth upgrade: hold an address on the peer's subnet");
-                    } else {
-                        warn!("Bandwidth upgrade: no address on the peer's subnet; trying anyway");
+                #[cfg(target_os = "linux")]
+                let socket = {
+                    let socket = joined_ap
+                        .lock()
+                        .map_err(|_| anyhow!("hotspot state unavailable"))?
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("no joined hotspot"))?
+                        .socket_for(address.0)?;
+                    socket.connect(address.into()).await?
+                };
+                #[cfg(target_os = "windows")]
+                let socket = {
+                    if !crate::hdl::wait_for_route(address.0).await {
+                        return Err(anyhow!("no route to hotspot"));
                     }
-                }
-
-                // One connect. The phone offers its network only once it is
-                // listening on it, and this runs once we hold an address there.
-                // It used to retry every 500 ms for 20 s, each try capped at
-                // 5 s. A failure leaves the transfer on BLE.
-                let socket = tokio::net::TcpStream::connect(format!("{gateway}:{port}"))
-                    .await
-                    .map_err(|e| anyhow!("could not reach {gateway}:{port}: {e}"))?;
-
-                introduce_over_upgraded_socket(socket, endpoint_id, unencrypted, upgrade_tx).await
+                    tokio::net::TcpStream::connect(address).await?
+                };
+                introduce_over_upgraded_socket(
+                    socket,
+                    endpoint_id,
+                    unencrypted,
+                    expect_ack,
+                    upgrade_tx,
+                )
+                .await
             };
-
             tokio::select! {
-                r = run => match r {
-                    // Signal the main loop to send LAST_WRITE and complete the
-                    // switch. Only on success - a failed join leaves us on BLE.
-                    Ok(()) => ready.store(true, std::sync::atomic::Ordering::Relaxed),
-                    Err(e) => {
-                        warn!("Bandwidth upgrade: join failed, staying on BLE: {e}");
-                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                result = tokio::time::timeout(Duration::from_secs(5), run) => match result {
+                    Ok(Ok(())) => ready.cancel(),
+                    _ => {
+                        warn!("Bandwidth upgrade: hotspot connection or introduction failed");
+                        failed.cancel();
                     }
                 },
-                _ = cancel.cancelled() => {
-                    info!("Bandwidth upgrade: the transfer ended before the upgrade did");
-                }
+                _ = cancel.cancelled() => {}
             }
         }));
     }
@@ -2447,7 +2367,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         feature = "experimental",
         any(target_os = "windows", target_os = "linux")
     ))]
-    fn spawn_lan_upgrade(&mut self, ip: std::net::Ipv4Addr, port: u16) {
+    fn spawn_lan_upgrade(&mut self, ip: std::net::Ipv4Addr, port: u16, expect_ack: bool) {
         if self.join_started {
             return;
         }
@@ -2456,7 +2376,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         };
         self.join_started = true;
         let endpoint_id = String::from_utf8_lossy(&self.endpoint_id).to_string();
-        let unencrypted = self.upgrade_unencrypted;
+        let failed = self.join_failed.clone();
         let ready = self.join_ready.clone();
         let cancel = self.join_cancel.clone();
 
@@ -2473,13 +2393,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
                     .await
                     .map_err(|e| anyhow!("could not reach {ip}:{port}: {e}"))?;
 
-                introduce_over_upgraded_socket(socket, endpoint_id, unencrypted, upgrade_tx).await
+                introduce_over_upgraded_socket(socket, endpoint_id, false, expect_ack, upgrade_tx)
+                    .await
             };
 
             tokio::select! {
-                r = run => match r {
-                    Ok(()) => ready.store(true, std::sync::atomic::Ordering::Relaxed),
-                    Err(e) => warn!("Bandwidth upgrade: LAN connect failed, staying on BLE: {e}"),
+                r = tokio::time::timeout(Duration::from_secs(5), run) => match r {
+                    Ok(Ok(())) => ready.cancel(),
+                    _ => {
+                        warn!("Bandwidth upgrade: LAN connection or introduction failed");
+                        failed.cancel();
+                    }
                 },
                 _ = cancel.cancelled() => {
                     info!("Bandwidth upgrade: the transfer ended before the upgrade did");
@@ -2533,6 +2457,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         self.cleanup_upgrade().await;
         self.join_cancel = tokio_util::sync::CancellationToken::new();
         self.join_failed = Default::default();
+        self.join_ready = Default::default();
         self.join_started = false;
         self.upgrade_over = UpgradeOver {
             hotspot: false,
@@ -2540,6 +2465,94 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         };
         self.send_supported_mediums().await?;
         self.send_upgrade_path_request().await
+    }
+
+    /// Only the dedicated bootstrap path can restart on the LAN. It
+    /// has not sent a single file chunk, including empty file markers.
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    fn upgrade_error(&self) -> anyhow::Error {
+        if self.state.state == State::Cancelled {
+            anyhow!(crate::errors::AppError::NotAnError)
+        } else if self.upgrade_over.hotspot && !self.upgrade_over.lan {
+            anyhow!(crate::errors::AppError::NoDirectLink)
+        } else {
+            anyhow!("could not establish the upgraded channel")
+        }
+    }
+
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    async fn wait_for_direct_link(&mut self) -> Result<(), anyhow::Error> {
+        let failed = self.join_failed.clone();
+        let deadline = tokio::time::Instant::now() + HOTSPOT_OFFER_BOUND;
+        // Covers a scan, association, introduction and channel handoff.
+        let overall = deadline + Duration::from_secs(40);
+        while !self.upgraded {
+            let until = if self.join_started { overall } else { deadline };
+            tokio::select! {
+                biased;
+                _ = failed.cancelled() => return Err(self.upgrade_error()),
+                _ = tokio::time::sleep_until(until) => return Err(self.upgrade_error()),
+                result = self.await_next_frame() => result?,
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    async fn wait_for_socket(&mut self) -> Result<(), anyhow::Error> {
+        let timeout = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(timeout);
+        loop {
+            tokio::select! {
+                _ = self.join_ready.cancelled() => return Ok(()),
+                _ = self.join_failed.cancelled() => return Err(self.upgrade_error()),
+                _ = &mut timeout => return Err(self.upgrade_error()),
+                msg = self.receiver.recv() => {
+                    if msg.is_ok_and(|msg| self.is_cancel_for_us(&msg)) {
+                        return self.cancel_by_user().await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// An introduction ACK is plaintext and cannot establish encryption.
+    /// Require a fresh encrypted keepalive echo before sending any file
+    /// bytes on a hotspot that advertised optional encryption.
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    async fn verify_upgrade(&mut self) -> Result<(), anyhow::Error> {
+        let seq = rand::random::<u32>();
+        self.probe = Some(seq);
+        let verify = async {
+            self.encrypt_and_send(&super::keep_alive(false, Some(seq)))
+                .await?;
+            while self.probe.is_some() {
+                self.await_next_frame().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        match tokio::time::timeout(Duration::from_secs(3), verify).await {
+            Ok(result) => result,
+            Err(_) if self.state.state == State::Cancelled => {
+                Err(anyhow!(crate::errors::AppError::NotAnError))
+            }
+            Err(_) => {
+                warn!("Bandwidth upgrade: no authenticated keepalive echo");
+                Err(self.upgrade_error())
+            }
+        }
     }
 
     /// Move the stream onto the upgraded socket.
@@ -2551,65 +2564,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         any(target_os = "windows", target_os = "linux")
     ))]
     async fn switch_to_upgraded_medium(&mut self) -> Result<(), anyhow::Error> {
-        // Register for the confirmation *before* asking, so the splice cannot
-        // complete in the gap and leave us waiting for a signal already sent.
-        let confirmed = self.switched.clone();
-        let wait = confirmed.as_ref().map(|n| n.notified());
+        let Some(switched) = self.switched.clone() else {
+            return Err(self.upgrade_error());
+        };
+        let Some(tx) = self.switch_tx.clone() else {
+            return Err(self.upgrade_error());
+        };
+        let wait = switched.notified();
         tokio::pin!(wait);
-        if let Some(w) = wait.as_mut().as_pin_mut() {
-            w.enable();
-        }
-
-        // Everything written so far, SAFE_TO_CLOSE last, belongs to the old
-        // channel. The transport sends all of it there before it moves, and
-        // nothing more is written until it has.
-        if let Some(tx) = &self.switch_tx {
-            if tx.send(self.written).is_err() {
-                warn!("Bandwidth upgrade: the transport has already stopped");
-            }
-        }
-
-        // Wait for the transport to report the socket spliced. No deadline.
-        //
-        // There was a 10s bound here and it was actively harmful: the transport
-        // is not stuck during this wait, it is finishing BLE writes that were
-        // already queued - a 32 KB frame at 6 KB/s is about five seconds, so ten
-        // is entirely ordinary. When the bound expired we carried on as though
-        // upgraded and started writing 512 KB chunks into a bridge still
-        // draining over BLE. Measured: we declared the switch at 19:23:42, the
-        // transport actually spliced at 19:23:43, and the transfer died of a
-        // broken pipe a minute later.
-        //
-        // Nothing can hang here indefinitely. Every Weave write is bounded, so a
-        // dead link ends the pump, which drops the duplex and fails this
-        // transfer with a real error rather than a silent corruption.
-        //
-        // Cancel is the one thing that ends the wait early: the user pressing it
-        // during the switch used to be ignored until the splice finished.
-        if let Some(mut w) = wait.as_pin_mut() {
-            loop {
-                tokio::select! {
-                    _ = &mut w => break,
-                    msg = self.receiver.recv() => match msg {
-                        Ok(msg) if self.is_cancel_for_us(&msg) => return self.cancel_by_user().await,
-                        _ => {}
-                    },
+        wait.as_mut().enable();
+        tx.send(self.written).map_err(|_| self.upgrade_error())?;
+        let deadline = tokio::time::sleep(Duration::from_secs(20));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut wait => break,
+                _ = tx.closed() => return Err(self.upgrade_error()),
+                _ = &mut deadline => return Err(self.upgrade_error()),
+                msg = self.receiver.recv() => {
+                    if msg.is_ok_and(|msg| self.is_cancel_for_us(&msg)) {
+                        return self.cancel_by_user().await;
+                    }
                 }
             }
         }
 
         self.upgraded = true;
-        self.unencrypted = self.upgrade_unencrypted;
+        match self.upgrade_policy {
+            UpgradeEncryptionPolicy::Encrypted => {}
+            UpgradeEncryptionPolicy::AllowUnencryptedHotspot
+                if crate::allow_unencrypted_hotspot() =>
+            {
+                self.unencrypted = true
+            }
+            UpgradeEncryptionPolicy::AllowUnencryptedHotspot => return Err(self.upgrade_error()),
+            UpgradeEncryptionPolicy::VerifyEncryptedHotspot => self.verify_upgrade().await?,
+        }
         // Back to large chunks. 32 KB was chosen so a BLE write couldn't
         // monopolise the loop for 25s; on WiFi that small size caps us at
         // ~40 KB/s, because the per-chunk fixed cost (encrypt, UI update,
         // keepalive service) dominates - roughly one chunk a second regardless
         // of link speed. A 512 KB chunk amortises that overhead ~16x.
         self.chunk_size = 512 * 1024;
+        if self.state.state == State::SendingFiles {
+            self.update_state(|_| {}, true).await;
+        }
         info!(
             "Bandwidth upgrade: switched to the new medium ({}); raising chunk size",
             if self.unencrypted {
-                "unencrypted, as the peer offered"
+                "unencrypted hotspot, allowed by setting"
             } else {
                 "encrypted"
             }
@@ -2733,57 +2737,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         Ok(())
     }
 
-    /// Answer a KeepAlive.
-    async fn send_keepalive(&mut self) -> Result<(), anyhow::Error> {
-        let ack_frame = location_nearby_connections::OfflineFrame {
-            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-            v1: Some(location_nearby_connections::V1Frame {
-                r#type: Some(location_nearby_connections::v1_frame::FrameType::KeepAlive.into()),
-                keep_alive: Some(KeepAliveFrame { ack: Some(true) }),
-                ..Default::default()
-            }),
-        };
-
-        if self.state.encryption_done {
-            self.encrypt_and_send(&ack_frame).await
-        } else {
-            self.send_frame(ack_frame.encode_to_vec()).await
-        }
+    async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), anyhow::Error> {
+        let mut wire = Vec::with_capacity(data.len() + 4);
+        wire.extend_from_slice(&u32::try_from(data.len())?.to_be_bytes());
+        wire.extend_from_slice(&data);
+        self.write_frame(&wire).await
     }
 
-    async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), anyhow::Error> {
-        let length = data.len();
-
-        // Prepare length prefix in big-endian format
-        let length_bytes = [
-            (length >> 24) as u8,
-            (length >> 16) as u8,
-            (length >> 8) as u8,
-            length as u8,
-        ];
-
-        let mut prefixed_length = Vec::with_capacity(length + 4);
-        prefixed_length.extend_from_slice(&length_bytes);
-        prefixed_length.extend_from_slice(&data);
-
-        // Every frame that leaves this side, encrypted or not, at the point it
-        // hits the transport. Pairs with the peer's millisecond timestamps: the
-        // question that keeps going unanswered is which of our frames arrives
-        // on which side of the peer's switch to an encrypted channel, and that
-        // cannot be settled without knowing when each one went out.
-        trace!(
-            "send_frame: {length} B on the wire beginning {:02x?}",
-            &data[..data.len().min(12)]
-        );
-
-        self.socket.write_all(&prefixed_length).await?;
+    async fn write_frame(&mut self, wire: &[u8]) -> Result<(), anyhow::Error> {
+        self.socket.write_all(wire).await?;
         self.socket.flush().await?;
         #[cfg(all(
             feature = "experimental",
             any(target_os = "windows", target_os = "linux")
         ))]
         {
-            self.written += prefixed_length.len() as u64;
+            self.written += wire.len() as u64;
         }
 
         Ok(())
@@ -2813,20 +2782,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
         self.state.client_seq
     }
 
+    fn route(&self) -> crate::channel::SendRoute {
+        use crate::channel::SendRoute;
+        #[cfg(all(
+            feature = "experimental",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if self.upgrade_tx.is_some() {
+            if !self.upgraded {
+                return if self.upgrade_over.hotspot && !self.upgrade_over.lan {
+                    SendRoute::JoiningHotspot
+                } else {
+                    SendRoute::Bluetooth
+                };
+            }
+            if self.hotspot {
+                return if self.unencrypted {
+                    SendRoute::WifiOnlyHotspot
+                } else {
+                    SendRoute::EncryptedHotspot
+                };
+            }
+        }
+        SendRoute::Lan
+    }
+
     /// This transfer as the front end sees it.
     fn state_message(&self) -> ChannelMessage {
         ChannelMessage {
             id: self.state.id.clone(),
             direction: ChannelDirection::LibToFront,
             rtype: Some(crate::channel::TransferType::Outbound),
+            route: (self.state.state == State::SendingFiles).then(|| self.route()),
             state: Some(self.state.state.clone()),
             meta: self.state.transfer_metadata.clone(),
             ..Default::default()
         }
     }
 
-    fn publish_progress(&self) {
-        crate::channel::publish_progress(self.state_message());
+    fn publish_progress(&mut self) {
+        if self.state.progress_due(std::time::Instant::now()) {
+            crate::channel::publish_progress(self.state_message());
+        }
     }
 
     async fn update_state<F>(&mut self, f: F, inform: bool)
@@ -2839,7 +2836,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> OutboundRequest<S> {
             return;
         }
 
-        let _ = self.sender.send(self.state_message());
+        let message = self.state_message();
+        if let Some(route) = message.route {
+            info!(target: "rqs_lib::transport", "Sending via {route:?}");
+        }
+        let _ = self.sender.send(message);
         if matches!(
             self.state.state,
             State::Finished | State::Cancelled | State::Rejected | State::Disconnected
@@ -3055,5 +3056,402 @@ mod tests {
             Some(crate::errors::AppError::NotAnError)
         ));
         assert_eq!(or.state.state, State::Disconnected);
+    }
+
+    #[test]
+    fn bwu_log_summary_omits_sentinel_credentials() {
+        use crate::location_nearby_connections::{
+            bandwidth_upgrade_negotiation_frame::{
+                upgrade_path_info::{Medium, WifiHotspotCredentials},
+                EventType, UpgradePathInfo,
+            },
+            BandwidthUpgradeNegotiationFrame,
+        };
+        let sentinel_ssid = "SENTINEL-SSID-9f8e7d";
+        let sentinel_pass = "SENTINEL-PASS-1a2b3c";
+        let sentinel_gw = "198.51.100.77";
+        let frame = BandwidthUpgradeNegotiationFrame {
+            event_type: Some(EventType::UpgradePathAvailable.into()),
+            upgrade_path_info: Some(UpgradePathInfo {
+                medium: Some(Medium::WifiHotspot.into()),
+                wifi_hotspot_credentials: Some(WifiHotspotCredentials {
+                    ssid: Some(sentinel_ssid.to_owned()),
+                    password: Some(sentinel_pass.to_owned()),
+                    port: Some(42424),
+                    gateway: Some(sentinel_gw.to_owned()),
+                    frequency: Some(5200),
+                }),
+                supports_disabling_encryption: Some(true),
+                supports_client_introduction_ack: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let summary = describe_bwu_frame(&frame);
+        assert!(!summary.contains(sentinel_ssid));
+        assert!(!summary.contains(sentinel_pass));
+        assert!(!summary.contains(sentinel_gw));
+        assert!(summary.contains("freq=Some(5200)"));
+        assert!(summary.contains("has_hotspot=true"));
+        assert!(summary.contains("disable_enc=Some(true)"));
+    }
+
+    #[test]
+    fn upgrade_policy_keeps_lan_encrypted_and_gates_unencrypted_hotspot() {
+        assert_eq!(
+            upgrade_encryption_policy(false, true, false),
+            UpgradeEncryptionPolicy::VerifyEncryptedHotspot
+        );
+        assert_eq!(
+            upgrade_encryption_policy(false, true, true),
+            UpgradeEncryptionPolicy::AllowUnencryptedHotspot
+        );
+        assert_eq!(
+            upgrade_encryption_policy(false, false, false),
+            UpgradeEncryptionPolicy::Encrypted
+        );
+        assert_eq!(
+            upgrade_encryption_policy(true, true, true),
+            UpgradeEncryptionPolicy::Encrypted
+        );
+        assert_eq!(
+            upgrade_encryption_policy(true, true, false),
+            UpgradeEncryptionPolicy::Encrypted
+        );
+    }
+
+    #[cfg(all(
+        feature = "experimental",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[tokio::test]
+    async fn unsolicited_hotspot_offer_on_lan_is_ignored() {
+        use crate::location_nearby_connections::{
+            bandwidth_upgrade_negotiation_frame::{
+                upgrade_path_info::Medium, EventType, UpgradePathInfo,
+            },
+            BandwidthUpgradeNegotiationFrame,
+        };
+        crate::set_allow_unencrypted_hotspot(false);
+        let (client, _server) = tokio::io::duplex(4096);
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let mut or = OutboundRequest::new(
+            *b"abcd",
+            client,
+            "test-enc".to_owned(),
+            tx,
+            crate::hdl::OutboundPayload::Text("hi".to_owned()),
+            RemoteDeviceInfo {
+                name: "peer".to_owned(),
+                device_type: DeviceType::Phone,
+            },
+        );
+        let frame = location_nearby_connections::V1Frame {
+            r#type: Some(
+                location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+                    .into(),
+            ),
+            bandwidth_upgrade_negotiation: Some(BandwidthUpgradeNegotiationFrame {
+                event_type: Some(EventType::UpgradePathAvailable.into()),
+                upgrade_path_info: Some(UpgradePathInfo {
+                    medium: Some(Medium::WifiHotspot.into()),
+                    supports_disabling_encryption: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        or.process_offline_frame(location_nearby_connections::OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(frame),
+        })
+        .await
+        .unwrap();
+        assert_eq!(or.upgrade_policy, UpgradeEncryptionPolicy::Encrypted);
+        assert!(!or.unencrypted);
+        assert!(!or.join_started);
+        assert!(!or.join_failed.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn payload_transfer_control_ack_does_not_abort_transfer() {
+        use crate::location_nearby_connections::payload_transfer_frame::{
+            control_message::EventType as ControlEvent, ControlMessage,
+        };
+        let (client, _server) = tokio::io::duplex(4096);
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let mut or = OutboundRequest::new(
+            *b"abcd",
+            client,
+            "test-ctrl-ack".to_owned(),
+            tx,
+            crate::hdl::OutboundPayload::Text("hi".to_owned()),
+            RemoteDeviceInfo {
+                name: "peer".to_owned(),
+                device_type: DeviceType::Phone,
+            },
+        );
+        or.state.state = State::SendingFiles;
+        let frame = location_nearby_connections::OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                ),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Control.into()),
+                    payload_header: None,
+                    payload_chunk: None,
+                    control_message: Some(ControlMessage {
+                        event: Some(ControlEvent::PayloadReceivedAck.into()),
+                        offset: Some(1024),
+                    }),
+                }),
+                ..Default::default()
+            }),
+        };
+        or.process_offline_frame(frame).await.unwrap();
+        assert_eq!(or.state.state, State::SendingFiles);
+    }
+
+    #[tokio::test]
+    async fn payload_transfer_control_cancel_ends_cleanly() {
+        use crate::location_nearby_connections::payload_transfer_frame::{
+            control_message::EventType as ControlEvent, ControlMessage,
+        };
+        let (client, _server) = tokio::io::duplex(4096);
+        let (tx, _rx) = tokio::sync::broadcast::channel(8);
+        let mut or = OutboundRequest::new(
+            *b"abcd",
+            client,
+            "test-ctrl-cancel".to_owned(),
+            tx,
+            crate::hdl::OutboundPayload::Text("hi".to_owned()),
+            RemoteDeviceInfo {
+                name: "peer".to_owned(),
+                device_type: DeviceType::Phone,
+            },
+        );
+        or.state.state = State::SendingFiles;
+        let frame = location_nearby_connections::OfflineFrame {
+            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
+            v1: Some(location_nearby_connections::V1Frame {
+                r#type: Some(
+                    location_nearby_connections::v1_frame::FrameType::PayloadTransfer.into(),
+                ),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::Control.into()),
+                    payload_header: None,
+                    payload_chunk: None,
+                    control_message: Some(ControlMessage {
+                        event: Some(ControlEvent::PayloadCanceled.into()),
+                        offset: Some(0),
+                    }),
+                }),
+                ..Default::default()
+            }),
+        };
+        let err = or.process_offline_frame(frame).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(crate::errors::AppError::NotAnError)
+        ));
+        assert_eq!(or.state.state, State::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_truncated_final_frame_is_not_confirmation() {
+        for data in [&[0u8, 0][..], &[0, 0, 0, 2, 42], &[0, 0, 0, 0], &[255; 4]] {
+            let (mut sender, mut peer) = sender_with_everything_sent();
+            peer.write_all(data).await.unwrap();
+            drop(peer);
+            let error = sender.handle().await.unwrap_err();
+            assert!(error.is::<std::io::Error>());
+            assert_ne!(sender.state.state, State::Finished);
+        }
+    }
+
+    fn bootstrap() -> (
+        OutboundRequest<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        let (mut sender, peer) = sender_with_everything_sent();
+        sender.hang_up_deadline = None;
+        sender.upgrade_over = UpgradeOver {
+            hotspot: true,
+            lan: false,
+        };
+        sender.upgrade_policy = UpgradeEncryptionPolicy::VerifyEncryptedHotspot;
+        sender.state.encryption_done = true;
+        sender.state.encrypt_key = Some(vec![1; 32]);
+        sender.state.decrypt_key = Some(vec![1; 32]);
+        sender.state.send_hmac_key = Some(vec![2; 32]);
+        sender.state.recv_hmac_key = Some(vec![2; 32]);
+        (sender, peer)
+    }
+
+    #[tokio::test]
+    async fn plaintext_and_wrong_sequence_do_not_confirm_encryption() {
+        let (mut sender, _peer) = bootstrap();
+        sender.probe = Some(1);
+        // Observed after both failed S25 handoffs.
+        sender
+            .handle_frame(vec![8, 1, 18, 8, 8, 5, 50, 4, 8, 0, 16, 1])
+            .await
+            .unwrap();
+        sender
+            .handle_frame(super::super::keep_alive(true, Some(1)).encode_to_vec())
+            .await
+            .unwrap();
+        assert_eq!(sender.probe, Some(1));
+        assert_eq!(sender.state.client_seq, 0);
+        assert_eq!(sender.state.server_seq, 0);
+        let response = |state: &InnerState, n| {
+            super::super::crypto::secure_frame(state, &super::super::keep_alive(true, Some(n)))
+                .unwrap()[4..]
+                .to_vec()
+        };
+        sender.state.server_seq = 1;
+        let mut corrupted = response(&sender.state, 1);
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(sender.handle_frame(corrupted).await.is_err());
+        assert_eq!(sender.probe, Some(1));
+        sender
+            .handle_frame(response(&sender.state, 2))
+            .await
+            .unwrap();
+        assert_eq!(sender.probe, Some(1));
+        sender.state.server_seq = 2;
+        sender
+            .handle_frame(response(&sender.state, 1))
+            .await
+            .unwrap();
+        assert_eq!(sender.probe, None);
+        // ACKs must not generate more ACKs.
+        assert_eq!(sender.state.server_seq, 2);
+        assert!(!sender.unencrypted);
+    }
+
+    #[tokio::test]
+    async fn authenticated_probe_round_trips_without_advancing_twice() {
+        let (mut sender, peer) = bootstrap();
+        let mut receiver = crate::hdl::InboundRequest::new(
+            peer,
+            "peer".into(),
+            tokio::sync::broadcast::channel(16).0,
+        );
+        receiver.state.state = State::ReceivingFiles;
+        receiver.state.encryption_done = true;
+        receiver.state.encrypt_key = sender.state.decrypt_key.clone();
+        receiver.state.decrypt_key = sender.state.encrypt_key.clone();
+        receiver.state.send_hmac_key = sender.state.recv_hmac_key.clone();
+        receiver.state.recv_hmac_key = sender.state.send_hmac_key.clone();
+        let (sent, received) = tokio::join!(sender.verify_upgrade(), receiver.handle());
+        sent.unwrap();
+        received.unwrap();
+        assert_eq!((sender.state.client_seq, sender.state.server_seq), (1, 1));
+        assert_eq!(sender.probe, None);
+        assert!(!sender.unencrypted);
+    }
+
+    #[tokio::test]
+    async fn a_dead_pump_cannot_hang_the_switch() {
+        for closed_at_start in [false, true] {
+            let (mut sender, _peer) = bootstrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            sender.switch_tx = Some(tx);
+            sender.switched = Some(Default::default());
+            if closed_at_start {
+                drop(rx);
+            } else {
+                tokio::spawn(async move { rx.recv().await });
+            }
+            let err =
+                tokio::time::timeout(Duration::from_secs(1), sender.switch_to_upgraded_medium())
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref(),
+                Some(crate::errors::AppError::NoDirectLink)
+            ));
+            assert!(!sender.upgraded);
+        }
+    }
+
+    #[tokio::test]
+    async fn last_write_before_tcp_ack_waits_for_socket() {
+        let (mut sender, _peer) = bootstrap();
+        let ready = sender.join_ready.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            ready.cancel();
+        });
+        sender.wait_for_socket().await.unwrap();
+        assert!(sender.join_ready.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn failed_bootstrap_retries_without_sending_any_payload() {
+        let (mut sender, mut peer) = bootstrap();
+        sender.state.state = State::SentIntroduction;
+        sender
+            .state
+            .transferred_files
+            .insert(42, InternalFileInfo::default());
+        sender.join_failed.cancel();
+        let consent = sharing_nearby::V1Frame {
+            r#type: Some(sharing_nearby::v1_frame::FrameType::Response.into()),
+            connection_response: Some(sharing_nearby::ConnectionResponseFrame {
+                status: Some(sharing_nearby::connection_response_frame::Status::Accept.into()),
+            }),
+            ..Default::default()
+        };
+        let err = sender.process_consent(&consent).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(crate::errors::AppError::NoDirectLink)
+        ));
+        assert_eq!(sender.written, 0);
+        assert_eq!(sender.state.server_seq, 0);
+        drop(sender);
+        use tokio::io::AsyncReadExt;
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_does_not_fall_back() {
+        let (mut sender, _peer) = bootstrap();
+        sender
+            .sender
+            .send(ChannelMessage {
+                id: sender.state.id.clone(),
+                direction: ChannelDirection::FrontToLib,
+                action: Some(ChannelAction::CancelTransfer),
+                ..Default::default()
+            })
+            .unwrap();
+        let err = sender.verify_upgrade().await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref(),
+            Some(crate::errors::AppError::NotAnError)
+        ));
+        assert_eq!(sender.state.state, State::Cancelled);
+    }
+
+    #[test]
+    fn no_local_or_invalid_upgrade_destinations() {
+        for (ip, port) in [
+            ("127.0.0.1", 80),
+            ("239.2.3.4", 1),
+            ("0.0.0.0", 1),
+            ("192.168.1.1", 0),
+            ("192.168.1.1", -1),
+            ("192.168.1.1", 65536),
+        ] {
+            assert!(upgrade_address(ip.parse().unwrap(), port).is_none());
+        }
+        assert!(upgrade_address("192.168.49.1".parse().unwrap(), 8888).is_some());
     }
 }

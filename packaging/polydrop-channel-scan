@@ -1,0 +1,31 @@
+#!/usr/bin/bash -p
+# Request one scan on an ordinary non-DFS Wi-Fi channel. No network names,
+# credentials, profile edits, association or user-supplied command strings.
+set -eu
+umask 077
+export PATH=/usr/bin LC_ALL=C
+(( EUID == 0 && $# == 2 )) || exit 2
+iface=$1
+freq=$2
+[[ $iface =~ ^wl[a-zA-Z0-9_]{1,13}$ && -d /sys/class/net/$iface/phy80211 ]] || exit 2
+[[ -S /run/wpa_supplicant/$iface && -O /run/wpa_supplicant/$iface ]] || exit 2
+case $freq in
+    2412|2417|2422|2427|2432|2437|2442|2447|2452|2457|2462|2467|2472|\
+    5180|5200|5220|5240|5745|5765|5785|5805|5825) ;;
+    *) exit 2 ;;
+esac
+
+# Bound requests across all callers. /run is root-owned. Uptime is
+# monotonic and is reported to hundredths of a second.
+stamp=/run/polydrop-channel-scan
+exec 8>>"$stamp"
+flock -n 8 || exit 3
+read -r now _ </proc/uptime
+now=${now/./}
+[[ $now =~ ^[0-9]+$ ]] || exit 3
+if read -r previous <"$stamp" && [[ $previous =~ ^[0-9]+$ ]]; then
+    (( 10#$now - 10#$previous >= 25 )) || exit 3
+fi
+printf '%s\n' "$now" >"$stamp"
+reply=$(timeout 1 wpa_cli -p /run/wpa_supplicant -i "$iface" scan TYPE=ONLY "freq=$freq")
+[[ $reply == OK ]]

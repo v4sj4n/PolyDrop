@@ -76,7 +76,7 @@ async fn find_channel(phone: Address) -> Result<u8, anyhow::Error> {
 }
 
 /// Connect to the Quick Share service of `phone`.
-pub async fn open_rfcomm(phone: Address) -> Result<BleChannel, anyhow::Error> {
+pub async fn open_rfcomm(phone: Address, queue: usize) -> Result<BleChannel, anyhow::Error> {
     let started = std::time::Instant::now();
     let open = async {
         let channel = find_channel(phone).await.context("service directory")?;
@@ -91,13 +91,15 @@ pub async fn open_rfcomm(phone: Address) -> Result<BleChannel, anyhow::Error> {
         "{INNER_NAME}: connected in {} ms",
         started.elapsed().as_millis()
     );
-    Ok(carry(stream))
+    Ok(carry(stream, queue))
 }
 
 /// Put a transfer on `bluetooth`, ready to move to a faster socket.
-fn carry(bluetooth: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> BleChannel {
-    // Small for the reason `blea_send` gives.
-    let (near, far) = tokio::io::duplex(16 * 1024);
+pub(super) fn carry(
+    bluetooth: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    queue: usize,
+) -> BleChannel {
+    let (near, far) = tokio::io::duplex(queue);
     let (upgrade_tx, upgrade_rx) = mpsc::unbounded_channel();
     let (switch_tx, switch_rx) = mpsc::unbounded_channel();
     let switched = Arc::new(Notify::new());
@@ -213,7 +215,7 @@ mod tests {
     #[tokio::test]
     async fn the_switch_neither_loses_nor_misplaces_a_byte() {
         let (ours, mut phone) = tokio::io::duplex(64);
-        let mut channel = carry(ours);
+        let mut channel = carry(ours, super::super::blea_send::send_queue(false));
         let before = vec![7u8; 40_000];
         let after = vec![9u8; 100_000];
 

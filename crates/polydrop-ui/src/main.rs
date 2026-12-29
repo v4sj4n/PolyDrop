@@ -1,7 +1,6 @@
 //! `polydrop-ui`, the PolyDrop desktop app. Closing it does not stop the service.
 
 mod browser;
-mod client;
 mod devices;
 mod settings;
 mod theme;
@@ -42,7 +41,7 @@ fn main() {
             window.set_window_title("PolyDrop");
             theme::sync(window, cx);
             window.observe_window_appearance(theme::sync).detach();
-            let (actions, updates) = client::start();
+            let (actions, updates) = polydrop_client::start();
             let view = cx.new(|cx| window::Window::new(actions, updates, cx));
             cx.new(|cx| Root::new(view, window, cx))
         })

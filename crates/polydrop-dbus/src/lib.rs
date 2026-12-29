@@ -224,6 +224,10 @@ pub trait PolyDrop {
     #[zbus(property)]
     fn set_quick_share_enabled(&self, enabled: bool) -> zbus::Result<()>;
     #[zbus(property)]
+    fn allow_unencrypted_hotspot(&self) -> zbus::Result<bool>;
+    #[zbus(property)]
+    fn set_allow_unencrypted_hotspot(&self, enabled: bool) -> zbus::Result<()>;
+    #[zbus(property)]
     fn airdrop_status(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn airdrop_enabled(&self) -> zbus::Result<bool>;

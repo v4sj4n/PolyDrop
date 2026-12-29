@@ -9,7 +9,9 @@ use crate::securegcm::ukey2_client_init::CipherCommitment;
 use crate::utils::RemoteDeviceInfo;
 
 mod crypto;
-pub use crypto::{aes256_cbc_decrypt, aes256_cbc_encrypt};
+pub use crypto::aes256_cbc_decrypt;
+#[cfg(test)]
+pub use crypto::aes256_cbc_encrypt;
 
 #[cfg(feature = "experimental")]
 mod ble;
@@ -201,6 +203,7 @@ pub struct InnerState {
     pub remote_device_info: Option<RemoteDeviceInfo>,
     pub pin_code: Option<String>,
     pub transfer_metadata: Option<TransferMetadata>,
+    last_progress: Option<std::time::Instant>,
     pub transferred_files: HashMap<i64, InternalFileInfo>,
     // Names the inbound files are written under, in `TransferMetadata::files`
     // order. They differ from the sender's names on a clash (`1_<name>`), and
@@ -246,5 +249,41 @@ impl TextPayloadInfo {
             | TextPayloadInfo::Text(value)
             | TextPayloadInfo::Wifi((value, _)) => value.to_owned(),
         }
+    }
+}
+
+impl InnerState {
+    /// Keep the counters exact. Limit cloning the file list and waking the UI
+    /// to at most 10 Hz between the first and final updates of a transfer.
+    fn progress_due(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .last_progress
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_millis(100))
+            && !self
+                .transfer_metadata
+                .as_ref()
+                .is_some_and(|m| m.ack_bytes == m.total_bytes)
+        {
+            return false;
+        }
+        self.last_progress = Some(now);
+        true
+    }
+}
+
+fn keep_alive(ack: bool, seq_num: Option<u32>) -> crate::location_nearby_connections::OfflineFrame {
+    use crate::location_nearby_connections::{
+        offline_frame, v1_frame, KeepAliveFrame, OfflineFrame, V1Frame,
+    };
+    OfflineFrame {
+        version: Some(offline_frame::Version::V1.into()),
+        v1: Some(V1Frame {
+            r#type: Some(v1_frame::FrameType::KeepAlive.into()),
+            keep_alive: Some(KeepAliveFrame {
+                ack: Some(ack),
+                seq_num,
+            }),
+            ..Default::default()
+        }),
     }
 }

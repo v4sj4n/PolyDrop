@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# Check whether a linux-aurora kernel release includes the AWDL carrier fix
+# (aurora-silicon/linux#8039), and optionally build/install a verified,
+# reversible override into /usr/lib/modules/<kver>/updates/brcmfmac.ko.
+#
+# Usage:
+#   polydrop-check-awdl-patch [--check] [kver]
+#   sudo polydrop-check-awdl-patch --apply [--commit <sha>] [kver]
+#   polydrop-check-awdl-patch --hook     (reads package names from stdin)
+#
+# Security design:
+#   - Default mode (--check / --hook) is strictly read-only.
+#   - --apply never overwrites the stock signed module under kernel/, never
+#     touches /boot or initramfs, checks vermagic/depends/parms/aliases/
+#     exported symbols/undefined symbols before installing, and aborts cleanly
+#     if the upstream commit does not match <kver> or the patch fails --check.
+#   - Rollback: sudo rm /usr/lib/modules/<kver>/updates/brcmfmac.ko && sudo depmod -a <kver>
+set -euo pipefail
+umask 022
+
+SOURCES_URL="https://raw.githubusercontent.com/aurora-silicon/alarm-aurora/main/sources.json"
+REPO_URL="https://github.com/aurora-silicon/linux.git"
+RAW_BASE="https://raw.githubusercontent.com/aurora-silicon/linux"
+PR_DIFF_URL="https://github.com/aurora-silicon/linux/pull/8039.diff"
+CFG_REL="drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c"
+
+MODE="check"
+COMMIT_OVERRIDE=""
+KVER=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) MODE="check"; shift ;;
+    --apply) MODE="apply"; shift ;;
+    --hook)  MODE="hook";  shift ;;
+    --commit)
+      COMMIT_OVERRIDE="${2:-}"
+      [[ "$COMMIT_OVERRIDE" =~ ^[0-9a-f]{40}$ ]] || {
+        echo "ERROR: --commit requires a full 40-char hex SHA" >&2
+        exit 2
+      }
+      shift 2
+      ;;
+    -h|--help)
+      sed -n '2,18p' "$0"
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown option: $1" >&2
+      exit 2
+      ;;
+    *)
+      KVER="$1"
+      shift
+      ;;
+  esac
+done
+
+detect_kver() {
+  if [[ -n "$KVER" ]]; then
+    echo "$KVER"
+    return 0
+  fi
+  if command -v pacman >/dev/null 2>&1; then
+    local pkg_ver
+    pkg_ver="$(pacman -Q linux-aurora 2>/dev/null | awk '{print $2}' || true)"
+    if [[ -n "$pkg_ver" ]]; then
+      # e.g. 7.4.0.aurora27-1 -> 7.4.0-aurora27
+      local converted
+      converted="$(echo "$pkg_ver" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)\.aurora([0-9]+)-.*$/\1-aurora\2/')"
+      if [[ -d "/usr/lib/modules/$converted" ]]; then
+        echo "$converted"
+        return 0
+      fi
+    fi
+  fi
+  uname -r
+}
+
+lookup_commit_for_kver() {
+  local target="$1"
+  if [[ -n "$COMMIT_OVERRIDE" ]]; then
+    echo "$COMMIT_OVERRIDE"
+    return 0
+  fi
+  curl -fsSL --max-time 15 "$SOURCES_URL" | python3 -c '
+import json, sys
+target = sys.argv[1]
+data = json.load(sys.stdin)
+k = data.get("kernel-aurora") or {}
+if k.get("payload_release") == target and isinstance(k.get("commit"), str):
+    print(k["commit"])
+else:
+    sys.exit(3)
+' "$target"
+}
+
+check_upstream_has_pr8039() {
+  local commit="$1"
+  curl -fsSL --max-time 20 "$RAW_BASE/$commit/$CFG_REL" | python3 -c '
+import re, sys
+src = sys.stdin.read()
+
+def has_awdl_branch(fn_name: str) -> bool:
+    m = re.search(rf"(?m)^{re.escape(fn_name)}\s*\([^;]*?\)\s*\{{", src, re.S)
+    if not m:
+        return False
+    brace = m.end() - 1
+    depth = 0
+    end = brace
+    for i in range(brace, len(src)):
+        c = src[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    body = src[brace:end]
+    return bool(re.search(r"if\s*\(\s*ifp->is_awdl\s*\)[^{]*\{[^}]*brcmf_net_setcarrier\s*\(\s*ifp\s*,\s*true\s*\)", body, re.S))
+
+c_ok = has_awdl_branch("brcmf_notify_connect_status")
+r_ok = has_awdl_branch("brcmf_notify_roaming_status")
+print(f"connect={c_ok} roam={r_ok}")
+sys.exit(0 if (c_ok and r_ok) else 10)
+'
+}
+
+do_check() {
+  local kver="$1"
+  local mod_root="/usr/lib/modules/$kver"
+  local stock="$mod_root/kernel/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmfmac.ko"
+  local override="$mod_root/updates/brcmfmac.ko"
+  local kbuild="$mod_root/build"
+
+  echo "kver=$kver"
+  [[ -d "$mod_root" ]] || { echo "status=UNKNOWN (module dir missing: $mod_root)"; return 1; }
+  [[ -f "$stock" ]] || { echo "status=UNKNOWN (stock brcmfmac.ko missing or compressed)"; return 1; }
+
+  local has_headers=false
+  [[ -d "$kbuild" ]] && has_headers=true
+  echo "headers_installed=$has_headers"
+  echo "override_present=$([[ -f "$override" ]] && echo true || echo false)"
+  echo "active_module=$(modinfo -k "$kver" -n brcmfmac 2>/dev/null || echo "<unknown>")"
+
+  local commit
+  if ! commit="$(lookup_commit_for_kver "$kver" 2>/dev/null)"; then
+    echo "status=UNKNOWN (alarm-aurora sources.json does not pin $kver; pass --commit <sha> to check manually)"
+    return 3
+  fi
+  echo "kernel_commit=$commit"
+
+  local detail
+  if detail="$(check_upstream_has_pr8039 "$commit" 2>/dev/null)"; then
+    echo "upstream_pr8039=present ($detail)"
+    if [[ -f "$override" ]]; then
+      echo "status=PATCHED_UPSTREAM (stale override present; safe to remove: sudo rm '$override' && sudo depmod -a '$kver')"
+    else
+      echo "status=PATCHED_UPSTREAM"
+    fi
+    return 0
+  else
+    local rc=$?
+    if [[ $rc -eq 10 ]]; then
+      echo "upstream_pr8039=missing ($detail)"
+      if [[ -f "$override" ]]; then
+        echo "status=OVERRIDE_INSTALLED"
+        return 0
+      else
+        echo "status=MISSING_PATCH"
+        echo "next=sudo $0 --apply $kver"
+        return 10
+      fi
+    fi
+    echo "status=UNKNOWN (could not fetch $CFG_REL at $commit)"
+    return 3
+  fi
+}
+
+verify_ko() {
+  local stock="$1"
+  local built="$2"
+  diff -u <(modinfo "$stock" | grep -E '^(vermagic|depends|parm|license):' | sort) \
+          <(modinfo "$built" | grep -E '^(vermagic|depends|parm|license):' | sort)
+  diff -u <(modinfo -F alias "$stock" | sort) \
+          <(modinfo -F alias "$built" | sort)
+  diff -u <(llvm-nm -u "$stock" | awk '{print $2}' | sort) \
+          <(llvm-nm -u "$built" | awk '{print $2}' | sort)
+  diff -u <(llvm-nm -g --defined-only "$stock" | awk '{print $3}' | grep '^__ksymtab_\|^brcmf_' | sort) \
+          <(llvm-nm -g --defined-only "$built" | awk '{print $3}' | grep '^__ksymtab_\|^brcmf_' | sort)
+  python3 -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+for needle in (b"brcmfmac: awdl txstatus", b"awdl_trace", b"awdl_attach_pending"):
+    if needle not in data:
+        raise SystemExit(f"missing required string: {needle!r}")
+' "$built"
+}
+
+do_apply() {
+  local kver="$1"
+  [[ $EUID -eq 0 ]] || { echo "ERROR: --apply requires root" >&2; exit 2; }
+  local mod_root="/usr/lib/modules/$kver"
+  local stock="$mod_root/kernel/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmfmac.ko"
+  local override="$mod_root/updates/brcmfmac.ko"
+  local kbuild="$mod_root/build"
+
+  [[ -f "$stock" ]] || { echo "ERROR: stock module not found: $stock" >&2; exit 1; }
+  [[ -d "$kbuild" ]] || { echo "ERROR: headers missing: $kbuild (install linux-aurora-headers first)" >&2; exit 1; }
+  for tool in git curl make clang ld.lld llvm-nm llvm-strip pahole modinfo depmod python3; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: missing required tool: $tool" >&2; exit 1; }
+  done
+
+  local commit
+  commit="$(lookup_commit_for_kver "$kver")" || {
+    echo "ERROR: cannot map $kver to a pinned commit in alarm-aurora sources.json; pass --commit <sha>" >&2
+    exit 3
+  }
+  echo "checking commit $commit for $kver..."
+  if check_upstream_has_pr8039 "$commit" >/dev/null; then
+    echo "PR #8039 is already present upstream in $kver; nothing to patch."
+    if [[ -f "$override" ]]; then
+      echo "Removing stale override $override..."
+      rm -f "$override"
+      depmod -a "$kver"
+    fi
+    return 0
+  fi
+
+  local work
+  work="$(mktemp -d /tmp/polydrop-brcmfmac.XXXXXX)"
+  trap 'rm -rf "$work"' EXIT
+
+  echo "fetching brcm80211 at $commit..."
+  git clone --quiet --depth=1 --filter=blob:none --no-checkout "$REPO_URL" "$work/src"
+  git -C "$work/src" sparse-checkout init --cone
+  git -C "$work/src" sparse-checkout set drivers/net/wireless/broadcom/brcm80211
+  git -C "$work/src" fetch --quiet --depth=1 origin "$commit"
+  git -C "$work/src" checkout --quiet "$commit"
+
+  curl -fsSL --max-time 20 "$PR_DIFF_URL" > "$work/pr8039.diff"
+  git -C "$work/src" apply --include="$CFG_REL" --check "$work/pr8039.diff"
+  git -C "$work/src" apply --include="$CFG_REL" "$work/pr8039.diff"
+
+  local moddir="$work/src/drivers/net/wireless/broadcom/brcm80211/brcmfmac"
+  echo "building brcmfmac.ko for $kver with LLVM=1..."
+  make -C "$kbuild" M="$moddir" LLVM=1 -j"$(nproc)" modules
+
+  local built="$work/brcmfmac.ko"
+  cp "$moddir/brcmfmac.ko" "$built"
+  llvm-strip --strip-debug "$built"
+
+  echo "verifying vermagic, depends, parms, aliases, symbols, and AWDL trace strings..."
+  verify_ko "$stock" "$built"
+
+  install -Dm644 "$built" "$override"
+  depmod -a "$kver"
+  echo "installed override: $(modinfo -k "$kver" -n brcmfmac)"
+  echo "rollback: sudo rm '$override' && sudo depmod -a '$kver'"
+}
+
+if [[ "$MODE" == "hook" ]]; then
+  # Drain pacman Target stdin; never fail a pacman transaction on network/offline checks.
+  cat >/dev/null || true
+  target_kver="$(detect_kver)"
+  do_check "$target_kver" || true
+  exit 0
+fi
+
+target_kver="$(detect_kver)"
+if [[ "$MODE" == "check" ]]; then
+  do_check "$target_kver"
+else
+  do_apply "$target_kver"
+fi

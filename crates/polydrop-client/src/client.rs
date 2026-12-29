@@ -24,6 +24,7 @@ pub struct Snapshot {
     pub airdrop_until: u64,
     pub airdrop_status: String,
     pub quick_share_enabled: bool,
+    pub allow_unencrypted_hotspot: bool,
     pub airdrop_enabled: bool,
     pub airdrop_problem: Option<String>,
     pub device_name: String,
@@ -48,6 +49,7 @@ pub enum Action {
     /// 0 hides.
     ShowFor(u32),
     SetQuickShare(bool),
+    SetAllowUnencryptedHotspot(bool),
     SetAirDrop(bool),
     ShowAirDrop(u32),
     Send(String, Vec<PathBuf>),
@@ -171,6 +173,7 @@ async fn read(polydrop: &PolyDropProxy<'_>) -> zbus::Result<Snapshot> {
         airdrop_until: visibility.get(AIRDROP).copied().unwrap_or(0),
         airdrop_status: polydrop.airdrop_status().await?,
         quick_share_enabled: polydrop.quick_share_enabled().await?,
+        allow_unencrypted_hotspot: polydrop.allow_unencrypted_hotspot().await?,
         airdrop_enabled: polydrop.airdrop_enabled().await?,
         airdrop_problem: capability.and_then(|c| c.reason),
         device_name: polydrop.device_name().await?,
@@ -188,6 +191,9 @@ fn text(path: &Path) -> Result<&str> {
 async fn act(polydrop: &PolyDropProxy<'_>, action: Action) -> Result<()> {
     match action {
         Action::SetQuickShare(on) => polydrop.set_quick_share_enabled(on).await?,
+        Action::SetAllowUnencryptedHotspot(on) => {
+            polydrop.set_allow_unencrypted_hotspot(on).await?
+        }
         Action::SetAirDrop(on) => polydrop.set_airdrop_enabled(on).await?,
         Action::ShowAirDrop(seconds) => {
             polydrop.set_visibility(AIRDROP, seconds).await?;

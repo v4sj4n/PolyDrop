@@ -119,7 +119,7 @@ impl Bus {
 
     #[zbus(property)]
     async fn devices(&self) -> Vec<Device> {
-        self.state.lock().devices.clone()
+        self.state.lock().offered()
     }
 
     #[zbus(property)]
@@ -192,6 +192,17 @@ impl Bus {
     #[zbus(property)]
     async fn set_quick_share_enabled(&self, enabled: bool) -> fdo::Result<()> {
         self.set(|reply| Command::SetQuickShareEnabled(enabled, reply))
+            .await
+    }
+
+    #[zbus(property)]
+    async fn allow_unencrypted_hotspot(&self) -> bool {
+        self.state.lock().config.allow_unencrypted_hotspot
+    }
+
+    #[zbus(property)]
+    async fn set_allow_unencrypted_hotspot(&self, enabled: bool) -> fdo::Result<()> {
+        self.set(|reply| Command::SetAllowUnencryptedHotspot(enabled, reply))
             .await
     }
 

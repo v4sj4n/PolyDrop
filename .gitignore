@@ -1,3 +1,6 @@
 target/
 phone-test.log
 received/
+/polydropd*.log
+dist/
+.qmlls.ini

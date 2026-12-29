@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Read-only diagnostic check for PolyDrop on Arch Linux ARM / Aurora Silicon.
+
+Reports board, kernel, driver, radio, package, TCP, helper, and running-daemon
+state without modifying the system or printing SSIDs, BSSIDs, MACs, IPs,
+serial numbers, device names, credentials, or raw logs.
+"""
+
+from __future__ import annotations
+
+import json
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+MAC_RE = re.compile(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+
+
+def run(cmd: list[str], timeout: float = 5.0) -> tuple[int | None, str]:
+    if not shutil.which(cmd[0]):
+        return None, f"<missing tool: {cmd[0]}>"
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except PermissionError:
+        return None, "<permission denied>"
+    except subprocess.TimeoutExpired:
+        return None, "<timed out>"
+    out = (res.stdout or res.stderr).strip()
+    return res.returncode, out
+
+
+def read_text(path: str | Path) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except PermissionError:
+        return "<permission denied>"
+    except FileNotFoundError:
+        return "<absent>"
+    except OSError as exc:
+        return f"<error: {exc.errno}>"
+
+
+def sha256_file(path: str | Path) -> str:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except PermissionError:
+        return "<permission denied>"
+    except FileNotFoundError:
+        return "<absent>"
+    except OSError as exc:
+        return f"<error: {exc.errno}>"
+
+
+def section(title: str) -> None:
+    print(f"\n=== {title} ===")
+
+
+def main() -> int:
+    section("Host & Kernel")
+    print(f"arch={os.uname().machine}")
+    print(f"kernel_running={os.uname().release}")
+    print(f"pagesize={os.sysconf('SC_PAGE_SIZE')}")
+    model = read_text("/proc/device-tree/model").replace("\x00", " ").strip()
+    compat = [
+        part
+        for part in read_text("/proc/device-tree/compatible").split("\x00")
+        if part and not part.startswith("<")
+    ]
+    print(f"model={model}")
+    print(f"compatible={','.join(compat) if compat else '<unavailable>'}")
+    modules_root = Path("/usr/lib/modules")
+    if modules_root.is_dir():
+        installed = sorted(p.name for p in modules_root.iterdir() if p.is_dir())
+        print(f"module_trees={','.join(installed) if installed else '<none>'}")
+    else:
+        print("module_trees=<unavailable>")
+
+    section("Packages")
+    seen_pkgs: set[str] = set()
+    for pkg in (
+        "linux-aurora",
+        "networkmanager-aurora",
+        "networkmanager",
+        "wpa_supplicant",
+        "iwd",
+        "bluez",
+        "omdrop-awdl",
+        "polkit",
+    ):
+        rc, out = run(["pacman", "-Q", pkg])
+        if rc == 0:
+            if out not in seen_pkgs:
+                seen_pkgs.add(out)
+                print(out)
+        elif rc is None:
+            print(f"{pkg}: {out}")
+            break
+        else:
+            print(f"{pkg}: <not installed>")
+
+    section("brcmfmac & AWDL telemetry")
+    params_dir = Path("/sys/module/brcmfmac/parameters")
+    if params_dir.is_dir():
+        for name in ("awdl", "awdl_trace", "awdl_hold_ms", "roamoff"):
+            path = params_dir / name
+            if path.exists():
+                val = read_text(path)
+                print(f"brcmfmac.{name}={MAC_RE.sub('<mac>', val)}")
+            else:
+                print(f"brcmfmac.{name}=<absent>")
+    else:
+        print("brcmfmac=<not loaded>")
+
+    # A locally patched updates/ module can take precedence over the
+    # stock image. Only identify a running object if its build ID matches.
+    rc, installed = run(["modinfo", "-n", "brcmfmac"])
+    candidates = set((modules_root / os.uname().release).rglob("brcmfmac.ko"))
+    if rc == 0:
+        selected = Path(installed).resolve()
+        print(f"modprobe_candidate={selected}")
+        if selected.suffix == ".ko":
+            candidates.add(selected)
+    try:
+        note = Path("/sys/module/brcmfmac/notes/.note.gnu.build-id").read_bytes()
+    except OSError:
+        note = b""
+    matched = False
+    for candidate in sorted(candidates):
+        try:
+            data = candidate.read_bytes()
+        except OSError:
+            continue
+        if len(note) >= 20 and note in data:
+            matched = True
+            print(f"running_ko={candidate} (build ID verified)")
+            print(f"ko_has_awdl_txstatus={b'brcmfmac: awdl txstatus' in data}")
+            print(f"ko_has_awdl_trace={b'awdl_trace' in data}")
+    if not matched:
+        print("running_ko=<unverified or compressed>")
+
+    flags = read_text("/sys/class/net/awdl0/flags")
+    if re.fullmatch(r"0x[0-9a-fA-F]+", flags) and int(flags, 16) & 1:
+        rc, status = run(["/usr/lib/omdrop/omdrop-discoverable", "status", "--json"])
+        try:
+            hidden = rc == 0 and json.loads(status).get("visible") is False
+        except (ValueError, AttributeError):
+            hidden = False
+        if hidden:
+            print("warning: AWDL is up while hidden. It can slow Wi-Fi scans.")
+            if not Path("/usr/lib/polydrop/polydrop-radio-off").is_file():
+                print("warning: AWDL cleanup helper is missing")
+
+    section("Wireless & AWDL interfaces")
+    net_root = Path("/sys/class/net")
+    found_iface = False
+    if net_root.is_dir():
+        for entry in sorted(net_root.iterdir()):
+            name = entry.name
+            is_wifi = (entry / "wireless").is_dir()
+            is_awdl = name.startswith("awdl")
+            if not (is_wifi or is_awdl):
+                continue
+            found_iface = True
+            fields = [
+                f"operstate={read_text(entry / 'operstate')}",
+                f"flags={read_text(entry / 'flags')}",
+                f"carrier={read_text(entry / 'carrier')}",
+                f"carrier_up_count={read_text(entry / 'carrier_up_count')}",
+                f"tx_packets={read_text(entry / 'statistics/tx_packets')}",
+                f"tx_dropped={read_text(entry / 'statistics/tx_dropped')}",
+                f"rx_packets={read_text(entry / 'statistics/rx_packets')}",
+            ]
+            print(f"{name}: " + " ".join(fields))
+            rc, link = run(["iw", "dev", name, "link"])
+            if rc == 0:
+                safe = [
+                    line.strip()
+                    for line in link.splitlines()
+                    if any(
+                        line.strip().startswith(prefix)
+                        for prefix in ("freq:", "signal:", "rx bitrate:", "tx bitrate:", "Not connected")
+                    )
+                ]
+                if safe:
+                    print("  link: " + " | ".join(safe))
+            rc, ps = run(["iw", "dev", name, "get", "power_save"])
+            if rc == 0:
+                print(f"  power_save: {ps}")
+    if not found_iface:
+        print("<no wireless or awdl interfaces found>")
+
+    rc, reg = run(["iw", "reg", "get"])
+    if rc == 0:
+        section("Regulatory summary")
+        for line in reg.splitlines():
+            if line.startswith(("global", "phy#", "country", "\t(")):
+                print(line)
+
+    rc, rfkill = run(["rfkill", "list"])
+    if rc == 0:
+        section("rfkill")
+        print(rfkill)
+
+    section("TCP & Helpers")
+    for key in (
+        "net.ipv4.tcp_congestion_control",
+        "net.ipv4.tcp_available_congestion_control",
+        "net.ipv4.tcp_moderate_rcvbuf",
+        "net.ipv4.tcp_wmem",
+        "net.ipv4.tcp_rmem",
+        "net.core.default_qdisc",
+        "net.core.rmem_max",
+        "net.core.wmem_max",
+    ):
+        rc, out = run(["sysctl", "-n", key])
+        print(f"{key}={out if rc == 0 else '<unavailable>'}")
+
+    for helper in (
+        "/usr/lib/omdrop/omdrop-discoverable",
+        "/usr/lib/polydrop/polydrop-radio-off",
+        "/usr/lib/polydrop/polydrop-channel-scan",
+        "/usr/share/polkit-1/actions/io.github.v4sj4n.PolyDrop.ChannelScan.policy",
+        "/usr/share/polkit-1/actions/io.github.v4sj4n.PolyDrop.policy",
+        "/etc/modules-load.d/polydrop-bbr.conf",
+    ):
+        print(f"exists {helper}: {Path(helper).exists()}")
+
+    section("Running polydropd vs repo release build")
+    repo_bin = Path(__file__).resolve().parent.parent / "target/release/polydropd"
+    repo_hash = sha256_file(repo_bin)
+    print(f"repo_release={repo_bin} sha256={repo_hash[:16]}...")
+    found_proc = False
+    for proc in sorted(Path("/proc").iterdir(), key=lambda p: p.name):
+        if not proc.name.isdigit():
+            continue
+        comm = read_text(proc / "comm")
+        if comm != "polydropd":
+            continue
+        found_proc = True
+        try:
+            exe_target = os.readlink(proc / "exe")
+        except OSError as exc:
+            exe_target = f"<unreadable: {exc.errno}>"
+        exe_hash = sha256_file(proc / "exe")
+        deleted = exe_target.endswith(" (deleted)")
+        matches = repo_hash == exe_hash and not repo_hash.startswith("<")
+        print(
+            f"pid={proc.name} deleted={deleted} matches_repo_release={matches} sha256={exe_hash[:16]}..."
+        )
+    if not found_proc:
+        print("running_polydropd=<none>")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

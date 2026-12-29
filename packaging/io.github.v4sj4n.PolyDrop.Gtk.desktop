@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PolyDrop
+Comment=Exchange files with nearby phones
+Exec=polydrop-gtk
+Icon=PolyDrop
+Terminal=false
+Categories=GNOME;GTK;Network;FileTransfer;
+Keywords=quick share;airdrop;send;receive;phone;
+StartupWMClass=io.github.v4sj4n.PolyDrop.Gtk

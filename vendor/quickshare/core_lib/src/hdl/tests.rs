@@ -257,12 +257,12 @@ fn kat_decrypts_a_frame_the_pixel_encrypted() {
     .unwrap();
 
     let smsg = SecureMessage::decode(&*hex::decode(KAT_SECURE_MESSAGE).unwrap()).unwrap();
-    let hab = HeaderAndBody::decode(&*smsg.header_and_body).unwrap();
+    let mut hab = HeaderAndBody::decode(&*smsg.header_and_body).unwrap();
 
     let decrypted =
-        crate::hdl::aes256_cbc_decrypt(&keys.client_key, hab.header.iv(), &hab.body).unwrap();
+        crate::hdl::aes256_cbc_decrypt(&keys.client_key, hab.header.iv(), &mut hab.body).unwrap();
 
-    let d2d = DeviceToDeviceMessage::decode(&*decrypted).unwrap();
+    let d2d = DeviceToDeviceMessage::decode(decrypted).unwrap();
     assert_eq!(d2d.sequence_number(), 1);
 
     // The body must be a decodable offline frame, not merely non-garbage.
@@ -299,14 +299,14 @@ fn aes256_cbc_decrypt_throughput() {
 
     // Encrypt ~16 MiB once, then time decrypting it repeatedly.
     let plaintext = vec![0x33u8; 16 * 1024 * 1024];
-    let ciphertext = crate::hdl::aes256_cbc_encrypt(&key, &iv, &plaintext).unwrap();
+    let ciphertext = crate::hdl::aes256_cbc_encrypt(&key, &iv, plaintext.clone()).unwrap();
 
     let iters = 16; // ~256 MiB decrypted in total
     let start = std::time::Instant::now();
     let mut decrypted_bytes = 0usize;
     for _ in 0..iters {
         // Use the result (len) so the decrypt cannot be optimised away.
-        decrypted_bytes += crate::hdl::aes256_cbc_decrypt(&key, &iv, &ciphertext)
+        decrypted_bytes += crate::hdl::aes256_cbc_decrypt(&key, &iv, &mut ciphertext.clone())
             .unwrap()
             .len();
     }
@@ -462,4 +462,179 @@ mod bytes_payload_buffers {
         buffer_bytes_chunk(&mut buffers, 1, 10, &chunk(0, b"abc", false), MAX).unwrap();
         assert!(buffer_bytes_chunk(&mut buffers, 1, 10, &chunk(5, b"x", false), MAX).is_err());
     }
+}
+
+/// How fast this computer can send and receive when the network is not the
+/// limit. Prints rather than asserts, because the answer depends on the machine:
+/// `cargo test --release -p rqs_lib loopback_speed -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, and only meaningful in a release build"]
+async fn loopback_speed() {
+    measure_loopback(false, false).await;
+}
+
+/// Include the real RFCOMM-to-TCP handoff and forwarding path. No Bluetooth
+/// adapter, Wi-Fi association or remote endpoint is involved.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "release performance measurement"]
+async fn upgraded_loopback_speed() {
+    measure_loopback(true, false).await;
+}
+
+/// Same encrypted introduction and consent. Both test peers omit SecureMessage
+/// only for the payload phase. This does not change any production setting.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "release performance measurement"]
+async fn wifi_only_loopback_speed() {
+    measure_loopback(true, true).await;
+}
+
+async fn measure_loopback(bridge: bool, plain: bool) {
+    use std::io::{Read, Write};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const SIZE: usize = 1 << 30;
+    let dir = std::env::temp_dir().join(format!("rqs-speed-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let dest = dir.join("received");
+    std::fs::create_dir_all(&dest).unwrap();
+    let source = dir.join("file.bin");
+    let mut block: Vec<u8> = (0..1 << 20).map(|_| rand::random()).collect();
+    let mut file = std::fs::File::create(&source).unwrap();
+    for n in 0..SIZE >> 20 {
+        block[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        file.write_all(&block).unwrap();
+    }
+    drop(file);
+
+    // Both measurements use the process-wide download directory.
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+    let previous = crate::CUSTOM_DOWNLOAD
+        .write()
+        .unwrap()
+        .replace(dest.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    crate::manager::tune_for_sending(&client).unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    server.set_nodelay(true).unwrap();
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    if bridge {
+        let (radio, _peer) = duplex(1024);
+        let channel = super::rfcomm_send::carry(radio, super::blea_send::send_queue(true));
+        let switched = channel.switched.notified();
+        tokio::pin!(switched);
+        switched.as_mut().enable();
+        channel.upgrade_tx.send(client).unwrap();
+        channel.switch_tx.send(0).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), switched)
+            .await
+            .unwrap();
+        measured_transfer(channel.stream, server, &source, SIZE, plain).await;
+    } else {
+        measured_transfer(client, server, &source, SIZE, plain).await;
+    }
+    #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+    {
+        assert!(!bridge);
+        measured_transfer(client, server, &source, SIZE, plain).await;
+    }
+    *crate::CUSTOM_DOWNLOAD.write().unwrap() = previous;
+
+    // Check the entire output outside the timed section, including ordering.
+    let mut received = std::fs::File::open(dest.join("file.bin")).unwrap();
+    assert_eq!(received.metadata().unwrap().len(), SIZE as u64);
+    let mut data = vec![0; block.len()];
+    for n in 0..SIZE >> 20 {
+        block[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        received.read_exact(&mut data).unwrap();
+        assert!(data == block, "corrupt block {n}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn measured_transfer(
+    client: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    server: tokio::net::TcpStream,
+    source: &std::path::Path,
+    size: usize,
+    plain: bool,
+) {
+    use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
+    let handshake = std::time::Instant::now();
+    let in_tx = broadcast::channel(64).0;
+    let mut ir = InboundRequest::new(server, "inbound".to_owned(), in_tx.clone());
+    let mut or = OutboundRequest::new(
+        *b"abcd",
+        client,
+        "outbound".to_owned(),
+        broadcast::channel(64).0,
+        OutboundPayload::Files(vec![source.to_string_lossy().into_owned()]),
+        RemoteDeviceInfo {
+            name: "peer".to_owned(),
+            device_type: DeviceType::Laptop,
+        },
+    );
+    or.benchmark_plain_payload = plain;
+    ir.benchmark_plain_payload = plain;
+    or.send_connection_request().await.unwrap();
+    or.send_ukey2_client_init().await.unwrap();
+    let sender = tokio::spawn(async move {
+        while or.handle().await.is_ok() {}
+        assert_eq!(or.state.state, State::Finished);
+    });
+
+    while ir.state.state != State::WaitingForUserConsent {
+        ir.handle().await.unwrap();
+    }
+    let prompt = handshake.elapsed();
+    in_tx
+        .send(ChannelMessage {
+            id: "inbound".to_owned(),
+            direction: ChannelDirection::FrontToLib,
+            action: Some(ChannelAction::AcceptTransfer),
+            ..Default::default()
+        })
+        .unwrap();
+    let start = std::time::Instant::now();
+    while ir.handle().await.is_ok() {}
+    let took = start.elapsed().as_secs_f64();
+    assert_eq!(ir.state.state, State::Finished);
+    tokio::time::timeout(Duration::from_secs(5), sender)
+        .await
+        .unwrap()
+        .unwrap();
+    println!(
+        "prompt={:.2} ms, {:.0} MB/s",
+        prompt.as_secs_f64() * 1000.,
+        size as f64 / 1e6 / took
+    );
+}
+
+#[test]
+fn progress_keeps_first_last_and_timed_updates() {
+    let mut state = super::InnerState {
+        transfer_metadata: Some(super::TransferMetadata {
+            ack_bytes: 1,
+            total_bytes: 100,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let now = std::time::Instant::now();
+    assert!(state.progress_due(now));
+    for n in 2..=99 {
+        state.transfer_metadata.as_mut().unwrap().ack_bytes = n;
+        assert!(!state.progress_due(now + Duration::from_millis(n)));
+    }
+    assert!(state.progress_due(now + Duration::from_millis(100)));
+    state.transfer_metadata.as_mut().unwrap().ack_bytes = 100;
+    assert!(state.progress_due(now + Duration::from_millis(101)));
 }

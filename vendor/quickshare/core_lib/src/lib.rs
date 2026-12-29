@@ -3,6 +3,7 @@ extern crate log;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::anyhow;
@@ -86,7 +87,7 @@ mod utils;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
 pub use hdl::bluez_experimental;
 #[cfg(all(feature = "experimental", target_os = "linux"))]
-pub use hdl::{own_network, reachable_over_bluetooth, worth_a_direct_link};
+pub use hdl::{own_network, reachable_over_bluetooth, set_airdrop_active, worth_a_direct_link};
 pub use hdl::{EndpointInfo, OutboundPayload, State, TextPayloadType, Visibility};
 pub use manager::SendInfo;
 pub use utils::{device_name, truncate_device_name, DeviceType, PartFile, MAX_DEVICE_NAME_LEN};
@@ -105,6 +106,21 @@ pub mod securegcm {
 
 pub mod location_nearby_connections {
     include!(concat!(env!("OUT_DIR"), "/location.nearby.connections.rs"));
+}
+
+/// Whether a peer's `WIFI_HOTSPOT` upgrade may disable `SecureMessage`
+/// encryption when the peer requests it. Off by default: never downgrade
+/// silently.
+static ALLOW_UNENCRYPTED_HOTSPOT: AtomicBool = AtomicBool::new(false);
+
+/// Configure whether `WIFI_HOTSPOT` upgrades may run without `SecureMessage`
+/// encryption when the peer requests it. Shared LAN transfers stay encrypted.
+pub fn set_allow_unencrypted_hotspot(allow: bool) {
+    ALLOW_UNENCRYPTED_HOTSPOT.store(allow, Ordering::Release);
+}
+
+pub fn allow_unencrypted_hotspot() -> bool {
+    ALLOW_UNENCRYPTED_HOTSPOT.load(Ordering::Acquire)
 }
 
 static CUSTOM_DOWNLOAD: RwLock<Option<PathBuf>> = RwLock::new(None);

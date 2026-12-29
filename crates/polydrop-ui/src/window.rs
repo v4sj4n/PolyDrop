@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, Context, Decorations, Div, ExternalPaths, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    Render, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px, svg,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{
@@ -17,8 +17,8 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::browser::Browser;
-use crate::client::{Action, Snapshot, Update};
 use crate::settings::Settings;
+use polydrop_client::{Action, Snapshot, Update};
 
 pub struct Window {
     pub state: Snapshot,
@@ -149,7 +149,10 @@ impl Render for Window {
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Icon::new(IconName::Send).text_color(theme.accent_foreground),
+                                    svg()
+                                        .data(polydrop_client::LOGO)
+                                        .size(px(20.))
+                                        .text_color(theme.accent_foreground),
                                 )
                                 .child(div().text_sm().font_semibold().child("PolyDrop")),
                         ),
@@ -276,10 +279,4 @@ pub fn clipped(id: impl Into<gpui::ElementId>, text: String) -> impl IntoElement
         .truncate()
         .child(text.clone())
         .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
-}
-
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }

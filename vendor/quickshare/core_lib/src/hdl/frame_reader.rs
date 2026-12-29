@@ -34,10 +34,8 @@
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 
-use crate::utils::stream_read_exact;
-
 /// A frame as it came off the wire, still encrypted.
-pub type RawFrame = Vec<u8>;
+pub type RawFrame = std::io::Result<Vec<u8>>;
 
 /// Spawn a reader over `reader`, returning the channel its frames arrive on.
 ///
@@ -65,8 +63,13 @@ where
                 }
                 frame = read_frame(&mut reader, sane_frame_length) => frame,
             };
-            let Some(frame) = frame else {
-                break;
+            let frame = match frame {
+                Ok(None) => break,
+                Ok(Some(data)) => Ok(data),
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
             };
 
             if tx.send(frame).await.is_err() {
@@ -79,33 +82,28 @@ where
     rx
 }
 
-/// One length-prefixed frame, or `None` once the transport is finished: EOF,
-/// a read error, or a length we refuse.
-async fn read_frame<R>(reader: &mut R, sane_frame_length: usize) -> Option<RawFrame>
+/// Only EOF exactly at a frame boundary can be a clean hang-up. A reset,
+/// partial frame or invalid length must never confirm a completed transfer.
+async fn read_frame<R>(reader: &mut R, sane_frame_length: usize) -> std::io::Result<Option<Vec<u8>>>
 where
     R: AsyncRead + Unpin,
 {
-    let mut length_buf = [0u8; 4];
-    if let Err(e) = stream_read_exact(reader, &mut length_buf).await {
-        // EOF is the normal end of a session; anything else is worth a line,
-        // but neither is fatal here - dropping `tx` tells the handler the
-        // transport is finished.
-        trace!("frame reader: read ended: {e}");
-        return None;
+    let mut prefix = [0u8; 4];
+    let n = reader.read(&mut prefix).await?;
+    if n == 0 {
+        return Ok(None);
     }
-
-    let msg_length = u32::from_be_bytes(length_buf) as usize;
-    if msg_length == 0 || msg_length > sane_frame_length {
-        error!("frame reader: refusing insane frame length {msg_length}");
-        return None;
+    reader.read_exact(&mut prefix[n..]).await?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if !(1..=sane_frame_length).contains(&length) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid frame length",
+        ));
     }
-
-    let mut frame = vec![0u8; msg_length];
-    if let Err(e) = reader.read_exact(&mut frame).await {
-        trace!("frame reader: incomplete frame: {e}");
-        return None;
-    }
-    Some(frame)
+    let mut frame = vec![0; length];
+    reader.read_exact(&mut frame).await?;
+    Ok(Some(frame))
 }
 
 #[cfg(test)]

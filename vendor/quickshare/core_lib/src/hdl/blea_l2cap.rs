@@ -471,7 +471,11 @@ pub(super) async fn channel_connected(stream: &impl AsRawFd) -> Result<(), anyho
 /// for a whole scan window. Discovery has not always just had this peer
 /// connected, either: one that broadcasts its full advertisement is listed
 /// without a connection ever being made.
-pub async fn open_l2cap(peripheral: Peripheral, psm: u16) -> Result<BleChannel, anyhow::Error> {
+pub async fn open_l2cap(
+    peripheral: Peripheral,
+    psm: u16,
+    queue: usize,
+) -> Result<BleChannel, anyhow::Error> {
     let _pause = super::DiscoveryPause::new();
     if !peripheral.is_connected().await.unwrap_or(false) {
         peripheral.connect().await?;
@@ -521,9 +525,7 @@ pub async fn open_l2cap(peripheral: Peripheral, psm: u16) -> Result<BleChannel, 
         stream.as_ref().send_mtu().unwrap_or_default()
     );
 
-    // Small for the reason `blea_send` gives: writes have to block until the
-    // bytes are really on their way, or "finished" means nothing.
-    let (near, mut far) = tokio::io::duplex(16 * 1024);
+    let (near, mut far) = tokio::io::duplex(queue);
 
     let (upgrade_tx, mut upgrade_rx) = mpsc::unbounded_channel::<tokio::net::TcpStream>();
     let (switch_tx, mut switch_rx) = mpsc::unbounded_channel::<u64>();

@@ -1,0 +1,15 @@
+[package]
+name = "polydrop-gtk"
+description = "The PolyDrop app for GNOME"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+async-channel = "2"
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+polydrop-client.workspace = true
+polydrop-dbus.workspace = true

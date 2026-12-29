@@ -1,0 +1,13 @@
+<RCC>
+  <qresource prefix="/devices">
+    <file alias="android.svg">../polydrop-client/assets/devices/android.svg</file>
+    <file alias="ipad.svg">../polydrop-client/assets/devices/ipad.svg</file>
+    <file alias="iphone.svg">../polydrop-client/assets/devices/iphone.svg</file>
+    <file alias="linux.svg">../polydrop-client/assets/devices/linux.svg</file>
+    <file alias="macos.svg">../polydrop-client/assets/devices/macos.svg</file>
+    <file alias="windows.svg">../polydrop-client/assets/devices/windows.svg</file>
+  </qresource>
+  <qresource prefix="/">
+    <file alias="logo.svg">../polydrop-client/assets/logo.svg</file>
+  </qresource>
+</RCC>

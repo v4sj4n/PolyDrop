@@ -1,0 +1,23 @@
+[package]
+name = "polydrop-kde"
+description = "The PolyDrop app for KDE Plasma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+links = "polydrop-kde"
+
+[dependencies]
+async-channel = "2"
+cxx = "1.0.176"
+cxx-qt = "0.10"
+cxx-qt-lib = { version = "0.10", features = ["qt_gui", "qt_qml"] }
+# Plasma's own widget style needs a QApplication.
+cxx-qt-lib-extras = "0.10"
+polydrop-client.workspace = true
+polydrop-dbus.workspace = true
+serde_json = "1"
+
+[build-dependencies]
+cxx-qt-build = "0.10"

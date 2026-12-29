@@ -53,15 +53,14 @@ use crate::hdl::{TextPayloadInfo, TextPayloadType};
 use crate::location_nearby_connections::payload_transfer_frame::{
     payload_header, PacketType, PayloadChunk, PayloadHeader,
 };
-use crate::location_nearby_connections::{KeepAliveFrame, OfflineFrame, PayloadTransferFrame};
+use crate::location_nearby_connections::{OfflineFrame, PayloadTransferFrame};
 use crate::securegcm::ukey2_alert::AlertType;
 use crate::securegcm::{
-    ukey2_message, DeviceToDeviceMessage, GcmMetadata, Type, Ukey2Alert, Ukey2ClientFinished,
-    Ukey2ClientInit, Ukey2HandshakeCipher, Ukey2Message, Ukey2ServerInit,
+    ukey2_message, DeviceToDeviceMessage, Ukey2Alert, Ukey2ClientFinished, Ukey2ClientInit,
+    Ukey2HandshakeCipher, Ukey2Message, Ukey2ServerInit,
 };
 use crate::securemessage::{
-    EcP256PublicKey, EncScheme, GenericPublicKey, Header, HeaderAndBody, PublicKeyType,
-    SecureMessage, SigScheme,
+    EcP256PublicKey, GenericPublicKey, HeaderAndBody, PublicKeyType, SecureMessage,
 };
 use crate::sharing_nearby::{paired_key_result_frame, text_metadata};
 use crate::utils::{
@@ -79,6 +78,9 @@ const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 /// `tokio::net::TcpStream`.
 #[derive(Debug)]
 pub struct InboundRequest<S> {
+    // Only the loopback benchmark emulates a phone using Wi-Fi protection alone.
+    #[cfg(test)]
+    pub(super) benchmark_plain_payload: bool,
     /// Write half only. Reading happens in a separate task - see `frames` and
     /// `frame_reader` for why.
     socket: tokio::io::WriteHalf<S>,
@@ -189,6 +191,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         let upgrade_session = tokio_util::sync::CancellationToken::new();
 
         Self {
+            #[cfg(test)]
+            benchmark_plain_payload: false,
             socket: writer,
             frames,
             state: InnerState {
@@ -328,7 +332,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             // Whichever loses simply hasn't consumed its message yet.
             frame = self.frames.recv() => {
                 match frame {
-                    Some(frame_data) => self.handle_frame(frame_data).await?,
+                    Some(frame_data) => self.handle_frame(frame_data?).await?,
                     // The reader task ended: the transport is finished.
                     None => return Err(anyhow!(std::io::Error::from(
                         std::io::ErrorKind::UnexpectedEof
@@ -399,6 +403,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                     false,
                 )
                 .await;
+            }
+            #[cfg(test)]
+            State::ReceivingFiles if self.benchmark_plain_payload => {
+                self.process_offline_frame(OfflineFrame::decode(&*frame_data)?)
+                    .await?;
             }
             _ => {
                 debug!("Handling SecureMessage frame");
@@ -1447,15 +1456,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
 
         let header_and_body = HeaderAndBody::decode(&*smsg.header_and_body)?;
 
-        let msg_data = header_and_body.body;
+        let mut msg_data = header_and_body.body;
         let key = self.state.decrypt_key.as_ref().unwrap();
 
         let prof_a = std::time::Instant::now();
         let decrypted =
-            crate::hdl::aes256_cbc_decrypt(key, header_and_body.header.iv(), &msg_data)?;
+            crate::hdl::aes256_cbc_decrypt(key, header_and_body.header.iv(), &mut msg_data)?;
         self.prof_aes += prof_a.elapsed();
 
-        let d2d_msg = DeviceToDeviceMessage::decode(&*decrypted)?;
+        let d2d_msg = DeviceToDeviceMessage::decode(decrypted)?;
         // Everything from prof_t is HMAC + AES + protobuf decode - the CPU cost
         // of a frame; prof_aes isolates just the AES within it. Accumulate for
         // the throughput report at the file write.
@@ -1470,7 +1479,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             ));
         }
 
-        let offline = location_nearby_connections::OfflineFrame::decode(d2d_msg.message())?;
+        self.process_offline_frame(OfflineFrame::decode(d2d_msg.message())?)
+            .await
+    }
+
+    async fn process_offline_frame(&mut self, offline: OfflineFrame) -> Result<(), anyhow::Error> {
         let v1_frame = offline
             .v1
             .as_ref()
@@ -1665,7 +1678,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                                 self.prof_since = Some(now);
                             }
 
-                            // Every chunk updates the progress board; see
+                            // Every chunk updates the byte count; see
                             // channel::PROGRESS for why it isn't broadcast.
                             self.update_state(
                                 |e| {
@@ -1729,20 +1742,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                 }
             }
             location_nearby_connections::v1_frame::FrameType::KeepAlive => {
-                // Answer every one. Rate-limiting these to 12s was tried on the
-                // theory that fewer outbound indications would clear the BLE
-                // link's confirmation backlog; it measurably made things *worse*
-                // (failure moved from ~1.3 MB to ~777 KB), because there was no
-                // backlog to clear - the indications were confirming one at a
-                // time with `0 still queued`. Don't retry this.
-                trace!("Sending keepalive");
-                self.send_keepalive().await?;
+                if let Some(request) = v1_frame.keep_alive.as_ref().filter(|ka| !ka.ack()) {
+                    self.encrypt_and_send(&super::keep_alive(true, request.seq_num))
+                        .await?;
+                }
             }
             location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation => {
-                info!(
-                    "Received BandwidthUpgradeNegotiation: {:?}",
-                    v1_frame.bandwidth_upgrade_negotiation
-                );
+                if let Some(bwu) = &v1_frame.bandwidth_upgrade_negotiation {
+                    info!(
+                        "Bandwidth upgrade: peer sent {}",
+                        super::outbound::describe_bwu_frame(bwu)
+                    );
+                }
                 let is_path_request = v1_frame
                     .bandwidth_upgrade_negotiation
                     .as_ref()
@@ -2021,10 +2032,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
             for file in &introduction.file_metadata {
                 // The name is the peer's to choose; see sanitize_file_name.
                 let name = sanitize_file_name(file.name());
-                info!("File name: {:?}, saved as {name:?}", file.name());
 
                 if file.size() < 0 {
-                    return Err(anyhow!("file {name:?} has a negative size"));
+                    return Err(anyhow!("file has a negative size"));
                 }
 
                 // The real name, with a 1_/2_ prefix if this one is taken, is
@@ -2040,8 +2050,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                     file: None,
                     part: None,
                 };
-                total_bytes += info.total_size as u64;
-                self.state.transferred_files.insert(file.payload_id(), info);
+                total_bytes = total_bytes
+                    .checked_add(info.total_size as u64)
+                    .ok_or_else(|| anyhow!("total file size overflow"))?;
+                let id = file
+                    .payload_id
+                    .ok_or_else(|| anyhow!("missing file payload ID"))?;
+                if self.state.transferred_files.insert(id, info).is_some() {
+                    return Err(anyhow!("duplicate file payload ID"));
+                }
                 files_name.push(name);
             }
 
@@ -2061,7 +2078,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                 ..Default::default()
             };
 
-            info!("Asking for user consent: {:?}", metadata);
+            info!("Asking for user consent");
             self.update_state(
                 |e| {
                     e.transfer_metadata = Some(metadata);
@@ -2085,7 +2102,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                         ..Default::default()
                     };
 
-                    info!("Asking for user consent: {:?}", metadata);
+                    info!("Asking for user consent");
                     self.update_state(
                         |e| {
                             e.text_payload = Some(TextPayloadInfo::Url(meta.payload_id()));
@@ -2108,7 +2125,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
                         ..Default::default()
                     };
 
-                    info!("Asking for user consent: {:?}", metadata);
+                    info!("Asking for user consent");
                     self.update_state(
                         |e| {
                             e.text_payload = Some(TextPayloadInfo::Text(meta.payload_id()));
@@ -2359,7 +2376,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         )
         .await;
 
-        info!("Pin code: {:?}", self.state.pin_code);
+        info!("Pin code ready: {}", self.state.pin_code.is_some());
 
         Ok(())
     }
@@ -2448,46 +2465,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
     }
 
     async fn encrypt_and_send(&mut self, frame: &OfflineFrame) -> Result<(), anyhow::Error> {
-        let d2d_msg = DeviceToDeviceMessage {
-            sequence_number: Some(self.get_server_seq_inc().await),
-            message: Some(frame.encode_to_vec()),
-        };
-
-        let key = self.state.encrypt_key.as_ref().unwrap();
-        let msg_data = d2d_msg.encode_to_vec();
-        let iv = gen_random(16);
-
-        let encrypted = crate::hdl::aes256_cbc_encrypt(key, &iv, &msg_data)?;
-
-        let hb = HeaderAndBody {
-            body: encrypted,
-            header: Header {
-                encryption_scheme: EncScheme::Aes256Cbc.into(),
-                signature_scheme: SigScheme::HmacSha256.into(),
-                iv: Some(iv),
-                public_metadata: Some(
-                    GcmMetadata {
-                        r#type: Type::DeviceToDeviceMessage.into(),
-                        version: Some(1),
-                    }
-                    .encode_to_vec(),
-                ),
-                ..Default::default()
-            },
-        };
-
-        let mut hmac = HmacSha256::new_from_slice(self.state.send_hmac_key.as_ref().unwrap())?;
-        hmac.update(&hb.encode_to_vec());
-        let result = hmac.finalize();
-
-        let smsg = SecureMessage {
-            header_and_body: hb.encode_to_vec(),
-            signature: result.into_bytes().to_vec(),
-        };
-
-        self.send_frame(smsg.encode_to_vec()).await?;
-
-        Ok(())
+        #[cfg(test)]
+        if self.benchmark_plain_payload
+            && self.accepted_at.is_some()
+            && self.state.state != State::WaitingForUserConsent
+        {
+            return self.send_frame(frame.encode_to_vec()).await;
+        }
+        self.get_server_seq_inc().await;
+        let wire = super::crypto::secure_frame(&self.state, frame)?;
+        self.write_frame(&wire).await
     }
 
     /// Tell the client the prior (BLE) channel may be closed. Sent on the *old*
@@ -2515,40 +2502,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         Ok(())
     }
 
-    /// Answer a KeepAlive.
-    async fn send_keepalive(&mut self) -> Result<(), anyhow::Error> {
-        let ack_frame = location_nearby_connections::OfflineFrame {
-            version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
-            v1: Some(location_nearby_connections::V1Frame {
-                r#type: Some(location_nearby_connections::v1_frame::FrameType::KeepAlive.into()),
-                keep_alive: Some(KeepAliveFrame { ack: Some(true) }),
-                ..Default::default()
-            }),
-        };
-
-        if self.state.encryption_done {
-            self.encrypt_and_send(&ack_frame).await
-        } else {
-            self.send_frame(ack_frame.encode_to_vec()).await
-        }
+    async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), anyhow::Error> {
+        let mut wire = Vec::with_capacity(data.len() + 4);
+        wire.extend_from_slice(&u32::try_from(data.len())?.to_be_bytes());
+        wire.extend_from_slice(&data);
+        self.write_frame(&wire).await
     }
 
-    async fn send_frame(&mut self, data: Vec<u8>) -> Result<(), anyhow::Error> {
-        let length = data.len();
-
-        // Prepare length prefix in big-endian format
-        let length_bytes = [
-            (length >> 24) as u8,
-            (length >> 16) as u8,
-            (length >> 8) as u8,
-            length as u8,
-        ];
-
-        let mut prefixed_length = Vec::with_capacity(length + 4);
-        prefixed_length.extend_from_slice(&length_bytes);
-        prefixed_length.extend_from_slice(&data);
-
-        self.socket.write_all(&prefixed_length).await?;
+    async fn write_frame(&mut self, wire: &[u8]) -> Result<(), anyhow::Error> {
+        self.socket.write_all(wire).await?;
         self.socket.flush().await?;
 
         Ok(())
@@ -2590,8 +2552,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> InboundRequest<S> {
         }
     }
 
-    fn publish_progress(&self) {
-        crate::channel::publish_progress(self.state_message());
+    fn publish_progress(&mut self) {
+        if self.state.progress_due(std::time::Instant::now()) {
+            crate::channel::publish_progress(self.state_message());
+        }
     }
 
     async fn update_state<F>(&mut self, f: F, inform: bool)
@@ -2686,12 +2650,13 @@ pub(crate) async fn serve_upgrade_listener(
                 debug!("Bandwidth upgrade: transfer ended, closing the upgrade listener");
                 return;
             }
-            accepted = listener.accept() => match accepted {
+            accepted = listener.accept(), if introducing.len() < 8 => match accepted {
                 Ok((socket, addr)) => {
                     info!("*** Bandwidth upgrade: connection from {addr} ***");
                     let expected = expected_endpoint_id.clone();
                     introducing.spawn(async move {
-                        introduce_upgraded_channel(socket, expected.as_deref()).await
+                        tokio::time::timeout(Duration::from_secs(5), introduce_upgraded_channel(socket, expected.as_deref()))
+                            .await.map_err(|_| anyhow!("upgrade introduction timed out"))?
                     });
                 }
                 // About that one connection; the listener is still good.
@@ -2753,38 +2718,36 @@ pub(crate) async fn introduce_upgraded_channel(
     use crate::location_nearby_connections::BandwidthUpgradeNegotiationFrame;
     use crate::utils::stream_read_exact;
 
+    let expected = expected_endpoint_id
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("no peer endpoint for this upgrade"))?;
     let mut length_buf = [0u8; 4];
     stream_read_exact(&mut socket, &mut length_buf).await?;
-    let length = i32::from_be_bytes(length_buf);
-    if length <= 0 || length > SANE_FRAME_LENGTH {
-        return Err(anyhow!("insane introduction frame length: {length}"));
+    let length = u32::from_be_bytes(length_buf);
+    if !(1..=4096).contains(&length) {
+        return Err(anyhow!("invalid introduction frame length: {length}"));
     }
-
     let mut frame_buf = vec![0u8; length as usize];
     stream_read_exact(&mut socket, &mut frame_buf).await?;
     let frame = OfflineFrame::decode(frame_buf.as_slice())?;
-    info!("Bandwidth upgrade: introduction frame: {:?}", frame);
-
-    let endpoint_id = frame
+    let intro = frame
         .v1
         .as_ref()
-        .and_then(|v1| v1.bandwidth_upgrade_negotiation.as_ref())
+        .filter(|v| {
+            frame.version() == location_nearby_connections::offline_frame::Version::V1
+                && v.r#type()
+                    == location_nearby_connections::v1_frame::FrameType::BandwidthUpgradeNegotiation
+        })
+        .and_then(|v| v.bandwidth_upgrade_negotiation.as_ref())
         .filter(|bun| bun.event_type() == EventType::ClientIntroduction)
         .and_then(|bun| bun.client_introduction.as_ref())
-        .map(|intro| intro.endpoint_id.clone())
-        .ok_or_else(|| anyhow!("first frame on the upgraded socket was not CLIENT_INTRODUCTION"))?;
-
-    info!("*** Bandwidth upgrade: CLIENT_INTRODUCTION from endpoint_id={endpoint_id:?} ***");
-
-    // Anyone on the network can reach the listener; only the peer we are
-    // already talking to may take the transfer over to it.
-    if let Some(expected) = expected_endpoint_id {
-        if endpoint_id.as_deref() != Some(expected) {
-            return Err(anyhow!(
-                "introduced as {endpoint_id:?}, but this transfer is with {expected:?}"
-            ));
-        }
+        .ok_or_else(|| anyhow!("missing CLIENT_INTRODUCTION"))?;
+    // The endpoint ID routes the socket. The existing encrypted session
+    // authenticates all subsequent data.
+    if intro.endpoint_id.as_deref() != Some(expected) {
+        return Err(anyhow!("upgrade endpoint does not match this transfer"));
     }
+    socket.set_nodelay(true)?;
 
     let ack = OfflineFrame {
         version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
@@ -3041,5 +3004,34 @@ mod transfer_setup_tests {
             .await
             .expect("the session goes on");
         assert_eq!(request.state.state, State::ReceivedPairedKeyResult);
+    }
+
+    #[tokio::test]
+    async fn reject_ambiguous_and_overflowing_file_lists() {
+        for ids in [
+            [Some(1), Some(1), Some(2)],
+            [None, Some(2), Some(3)],
+            [Some(1), Some(2), Some(3)],
+        ] {
+            let (_peer, ours) = duplex(1024);
+            let mut receiver = InboundRequest::new(ours, "in".into(), broadcast::channel(8).0);
+            let frame = sharing_nearby::V1Frame {
+                r#type: Some(sharing_nearby::v1_frame::FrameType::Introduction.into()),
+                introduction: Some(sharing_nearby::IntroductionFrame {
+                    file_metadata: ids
+                        .into_iter()
+                        .map(|id| sharing_nearby::FileMetadata {
+                            name: Some("file".into()),
+                            payload_id: id,
+                            size: Some(i64::MAX),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(receiver.process_introduction(&frame).await.is_err());
+        }
     }
 }

@@ -13,6 +13,7 @@ pub struct Config {
     /// Left out: the user's download folder.
     pub download_dir: Option<PathBuf>,
     pub quick_share_enabled: bool,
+    pub allow_unencrypted_hotspot: bool,
     pub airdrop_enabled: bool,
     pub history_enabled: bool,
     pub port: u16,
@@ -24,6 +25,7 @@ impl Default for Config {
             device_name: None,
             download_dir: None,
             quick_share_enabled: true,
+            allow_unencrypted_hotspot: false,
             airdrop_enabled: false,
             history_enabled: true,
             port: 8898,

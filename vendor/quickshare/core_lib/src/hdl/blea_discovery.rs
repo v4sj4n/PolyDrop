@@ -48,23 +48,25 @@ static DISCOVERED: std::sync::LazyLock<
 /// Pixel produced three in two minutes. Each rotation looks like a new device,
 /// which is why the same phone appeared in the list repeatedly, and why picking
 /// an older entry failed with "Not connected": that address no longer exists.
-/// The device *name* is the stable identity, so remember which addresses belong
-/// to it and repoint all of them at the newest peripheral.
+/// Group addresses for display. On Linux, rotating addresses must also
+/// advertise the same endpoint before an old handle can be redirected.
 static NAME_ADDRESSES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<String>>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-/// The L2CAP channel each listed device takes Nearby connections on, by name.
-///
-/// By name for the same reason as `NAME_ADDRESSES`: the address the PSM was
-/// advertised from has usually rotated by the time the user picks the device.
-/// Linux only, because only there does the send path open that channel - see
-/// `blea_l2cap`.
+/// Keep radio details with the actual advertisement. Two devices can use
+/// the same display name. A name alone must not redirect a selected route.
 #[cfg(target_os = "linux")]
-static PEER_PSMS: std::sync::Mutex<ByName<u16>> = std::sync::Mutex::new(ByName::new());
+static PEER_PSMS: std::sync::Mutex<RadioCache<u16>> = std::sync::Mutex::new(RadioCache::new());
 
-/// The classic Bluetooth address of each listed device, by name.
 #[cfg(target_os = "linux")]
-static PEER_CLASSIC: std::sync::Mutex<ByName<[u8; 6]>> = std::sync::Mutex::new(ByName::new());
+#[derive(Clone, Copy)]
+struct Radio {
+    endpoint: [u8; 4],
+    classic: Option<[u8; 6]>,
+}
+
+#[cfg(target_os = "linux")]
+static RADIOS: std::sync::Mutex<RadioCache<Radio>> = std::sync::Mutex::new(RadioCache::new());
 
 /// Most devices remembered at once.
 ///
@@ -75,13 +77,13 @@ static PEER_CLASSIC: std::sync::Mutex<ByName<[u8; 6]>> = std::sync::Mutex::new(B
 #[cfg(target_os = "linux")]
 const MAX_PEERS: usize = 64;
 
-/// Device names and something each of them advertised, oldest first, never more
+/// Radio addresses and something each advertised, oldest first, never more
 /// than `MAX_PEERS` of them.
 #[cfg(target_os = "linux")]
-struct ByName<T>(std::collections::VecDeque<(String, T)>);
+struct RadioCache<T>(std::collections::VecDeque<(String, T)>);
 
 #[cfg(target_os = "linux")]
-impl<T: Copy> ByName<T> {
+impl<T: Copy> RadioCache<T> {
     const fn new() -> Self {
         Self(std::collections::VecDeque::new())
     }
@@ -111,24 +113,39 @@ impl<T: Copy> ByName<T> {
 /// The L2CAP channel advertised by the device listed at `address`, if any.
 #[cfg(target_os = "linux")]
 pub fn discovered_psm(address: &str) -> Option<u16> {
-    let name = name_for_address(address)?;
-    PEER_PSMS.lock().ok().and_then(|p| p.get(&name))
+    PEER_PSMS.lock().ok()?.get(address)
 }
 
 /// Where the device listed at `address` takes connections over classic
 /// Bluetooth, if it said.
 #[cfg(target_os = "linux")]
 pub fn classic_address(address: &str) -> Option<bluer::Address> {
-    let name = name_for_address(address)?;
-    PEER_CLASSIC.lock().ok()?.get(&name).map(bluer::Address)
+    RADIOS
+        .lock()
+        .ok()?
+        .get(address)?
+        .classic
+        .map(bluer::Address)
 }
 
-/// Remember how the device behind the full advertisement `adv` is reached.
 #[cfg(target_os = "linux")]
-fn remember_classic_address(name: &str, adv: &[u8]) {
-    let address = super::ble_receiver::advertised_classic_address(adv);
-    if let (Some(address), Ok(mut known)) = (address, PEER_CLASSIC.lock()) {
-        known.remember(name.to_owned(), address);
+pub(super) fn radio_endpoint(address: &str) -> Option<[u8; 4]> {
+    Some(RADIOS.lock().ok()?.get(address)?.endpoint)
+}
+
+#[cfg(target_os = "linux")]
+fn remember_radio(address: &str, adv: &[u8]) {
+    let Some(peer) = super::parse_peer_advertisement(adv) else {
+        return;
+    };
+    if let Ok(mut known) = RADIOS.lock() {
+        known.remember(
+            address.to_owned(),
+            Radio {
+                endpoint: peer.endpoint_id,
+                classic: super::ble_receiver::advertised_classic_address(adv),
+            },
+        );
     }
 }
 
@@ -139,6 +156,51 @@ pub fn fast_bluetooth_address(name: &str) -> Option<String> {
     let address = NAME_ADDRESSES.lock().ok()?.get(name)?.last().cloned()?;
     let fast = classic_address(&address).is_some() || discovered_psm(&address).is_some();
     fast.then_some(address)
+}
+
+/// Changes whenever a device's Bluetooth details were recorded.
+#[cfg(target_os = "linux")]
+static PEERS_CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+/// `fast_bluetooth_address`, once discovery has learned it. A phone is often
+/// found on the network seconds before its advertisement has been read, and a
+/// send started in between would not know this way to it. `None` when discovery
+/// is off, or the discovery budget expired: that stands in for a
+/// phone that is not advertising over Bluetooth, which nothing announces.
+#[cfg(target_os = "linux")]
+pub async fn wait_for_fast_bluetooth_address(name: &str) -> Option<String> {
+    let mut changed = PEERS_CHANGED.subscribe();
+    wait_for_address_inner(
+        &mut changed,
+        // A failed GATT slot read can precede the phone's own advertisement.
+        // Keep the per-connection deadline independent of the discovery budget.
+        std::time::Duration::from_secs(12),
+        || fast_bluetooth_address(name),
+        || BLE_SENDER.lock().is_ok_and(|sender| sender.is_some()),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_address_inner(
+    changed: &mut tokio::sync::watch::Receiver<()>,
+    bound: std::time::Duration,
+    mut lookup: impl FnMut() -> Option<String>,
+    mut active: impl FnMut() -> bool,
+) -> Option<String> {
+    let known = async {
+        loop {
+            if let Some(address) = lookup() {
+                return Some(address);
+            }
+            if !active() {
+                return None;
+            }
+            changed.changed().await.ok()?;
+        }
+    };
+    tokio::time::timeout(bound, known).await.ok()?
 }
 
 /// Record a peripheral under `name`, and repoint every address previously seen
@@ -157,9 +219,19 @@ fn remember_peer(name: &str, address: &str, peripheral: &btleplug::platform::Per
 
     if let Ok(mut found) = DISCOVERED.lock() {
         for a in addresses {
+            #[cfg(target_os = "linux")]
+            if a != address
+                && (radio_endpoint(address).is_none()
+                    || radio_endpoint(&a) != radio_endpoint(address))
+            {
+                continue;
+            }
             found.insert(a, peripheral.clone());
         }
     }
+    // Last, so that whoever is waiting finds all of it.
+    #[cfg(target_os = "linux")]
+    PEERS_CHANGED.send_replace(());
 }
 
 /// True if this name has already been listed, i.e. this is a rotated address for
@@ -194,8 +266,7 @@ fn name_for_address(address: &str) -> Option<String> {
 /// though nothing is wrong with the peer or the link. Discovery only refreshes
 /// while it is running, which it is not once the user has stopped scanning.
 ///
-/// Matching is by *name*, because that is the only stable identity here - the
-/// address we were given is by definition the one that expired.
+/// On Linux, match both name and endpoint when the address rotates.
 pub async fn refresh_peripheral(address: &str) -> Option<btleplug::platform::Peripheral> {
     let wanted = name_for_address(address)?;
     info!("{INNER_NAME}: refreshing a stale handle for {wanted}");
@@ -278,6 +349,20 @@ pub async fn refresh_peripheral(address: &str) -> Option<btleplug::platform::Per
             }
         };
         if name.as_deref() == Some(wanted.as_str()) {
+            #[cfg(target_os = "linux")]
+            {
+                let candidate = p.address().to_string();
+                if super::parse_full_advertisement(data).is_some() {
+                    remember_radio(&candidate, data);
+                }
+                if candidate == address
+                    || radio_endpoint(address)
+                        .is_some_and(|id| radio_endpoint(&candidate) == Some(id))
+                {
+                    break Some(p);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             break Some(p);
         }
         // One that could not be read is looked at again on its next
@@ -418,7 +503,16 @@ async fn read_peer_advertisement(
             read += 1;
             if let Some(found) = super::parse_full_advertisement(&value) {
                 #[cfg(target_os = "linux")]
-                remember_classic_address(&found.0, &value);
+                {
+                    let address = peripheral.address().to_string();
+                    remember_radio(&address, &value);
+                    // BlueZ can take several seconds to finish disconnecting
+                    // GATT. A classic socket uses a separate link and need
+                    // not wait. L2CAP still waits for LE cleanup.
+                    if classic_address(&address).is_some() && known_on_lan(&found.0) {
+                        remember_peer(&found.0, &address, peripheral);
+                    }
+                }
                 return Some(found);
             }
         }
@@ -435,7 +529,12 @@ async fn read_peer_advertisement(
     };
 
     // Don't hold connections to every device in range.
+    let disconnect = std::time::Instant::now();
     let _ = peripheral.disconnect().await;
+    debug!(
+        "{INNER_NAME}: released GATT connection in {} ms",
+        disconnect.elapsed().as_millis()
+    );
     result
 }
 
@@ -501,6 +600,8 @@ pub fn note_lan_peer(name: &str) {
 /// Forget the LAN peers seen so far. Called when discovery restarts, so a peer
 /// that has since left the network isn't suppressed forever.
 pub fn clear_lan_peers() {
+    #[cfg(target_os = "linux")]
+    super::clear_network_addresses();
     if let Ok(mut s) = LAN_NAMES.lock() {
         s.clear();
     }
@@ -513,7 +614,7 @@ pub fn clear_lan_peers() {
         d.clear();
     }
     #[cfg(target_os = "linux")]
-    if let (Ok(mut psms), Ok(mut classic)) = (PEER_PSMS.lock(), PEER_CLASSIC.lock()) {
+    if let (Ok(mut psms), Ok(mut classic)) = (PEER_PSMS.lock(), RADIOS.lock()) {
         psms.clear();
         classic.clear();
     }
@@ -981,7 +1082,7 @@ impl BleDiscovery {
                                         if let (Some(psm), Ok(mut psms)) =
                                             (header.psm, PEER_PSMS.lock())
                                         {
-                                            psms.remember(name.clone(), psm);
+                                            psms.remember(address.clone(), psm);
                                         }
                                         list_peer(
                                             &sender,
@@ -1027,7 +1128,7 @@ impl BleDiscovery {
                         Some(name) => {
                             #[cfg(target_os = "linux")]
                             if let Some(adv) = &advertised {
-                                remember_classic_address(&name, adv);
+                                remember_radio(&address, adv);
                             }
                             // Before it is listed, for the reason the header
                             // path gives above.
@@ -1038,7 +1139,7 @@ impl BleDiscovery {
                                     .and_then(super::ble_receiver::advertised_psm),
                                 PEER_PSMS.lock(),
                             ) {
-                                psms.remember(name.clone(), psm);
+                                psms.remember(address.clone(), psm);
                             }
                             list_peer(&self.sender, name, p.device_type, &address, &peripheral)
                         }
@@ -1112,7 +1213,52 @@ impl BleDiscovery {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{ByName, MAX_PEERS};
+    use super::{RadioCache, MAX_PEERS};
+
+    #[tokio::test]
+    async fn a_send_does_not_wait_for_bluetooth_while_discovery_is_off() {
+        let wait = super::wait_for_fast_bluetooth_address("Nobody");
+        let bound = std::time::Duration::from_secs(1);
+        assert_eq!(tokio::time::timeout(bound, wait).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn a_late_bluetooth_advertisement_wakes_a_waiting_send() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (tx, mut rx) = tokio::sync::watch::channel(());
+        let addr = Arc::new(Mutex::new(None::<String>));
+        let writer = addr.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            *writer.lock().unwrap() = Some("AA:BB:CC:DD:EE:FF".to_owned());
+            tx.send_replace(());
+        });
+        let got = super::wait_for_address_inner(
+            &mut rx,
+            Duration::from_secs(2),
+            || addr.lock().unwrap().clone(),
+            || true,
+        )
+        .await;
+        assert_eq!(got.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+    }
+
+    #[tokio::test]
+    async fn a_lan_peer_without_bluetooth_times_out_at_the_bound() {
+        let (_tx, mut rx) = tokio::sync::watch::channel(());
+        let start = tokio::time::Instant::now();
+        let got = super::wait_for_address_inner(
+            &mut rx,
+            std::time::Duration::from_millis(60),
+            || None,
+            || true,
+        )
+        .await;
+        assert_eq!(got, None);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(50));
+    }
 
     #[test]
     fn refreshes_lan_only_for_quick_share_and_limits_repeats() {
@@ -1138,7 +1284,7 @@ mod tests {
 
     #[test]
     fn peer_psms_stay_bounded_and_drop_the_oldest() {
-        let mut psms = ByName::new();
+        let mut psms = RadioCache::new();
         for n in 0..=MAX_PEERS {
             psms.remember(format!("invented {n}"), 0x0080);
         }
@@ -1149,7 +1295,7 @@ mod tests {
 
     #[test]
     fn a_name_seen_again_keeps_one_entry_with_the_new_channel() {
-        let mut psms = ByName::new();
+        let mut psms = RadioCache::new();
         psms.remember("Pixel".to_string(), 0x0081);
         psms.remember("Pixel".to_string(), 0x0083);
         assert_eq!(psms.0.len(), 1);

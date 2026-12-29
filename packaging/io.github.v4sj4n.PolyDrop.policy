@@ -6,8 +6,18 @@
   <vendor>PolyDrop</vendor>
   <vendor_url>https://github.com/v4sj4n/PolyDrop</vendor_url>
 
-  <!-- Starting AirDrop asks for no password from the active session, so ending
-       it does not either. The helper takes no arguments. -->
+  <!-- Starting AirDrop asks for no password from the active session, so
+       preparing and ending it do not either. They take no argument, or a single fixed word. -->
+  <action id="io.github.v4sj4n.PolyDrop.radio-share">
+    <description>Share the Wi-Fi adapter between AirDrop and Wi-Fi</description>
+    <message>Authentication is required to change the AirDrop radio</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/polydrop/polydrop-radio-share</annotate>
+  </action>
   <action id="io.github.v4sj4n.PolyDrop.radio-off">
     <description>Turn the AirDrop radio off</description>
     <message>Authentication is required to turn the AirDrop radio off</message>

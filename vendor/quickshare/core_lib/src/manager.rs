@@ -187,6 +187,72 @@ struct OutboundOptions {
     /// Signs the handshake so the peer that scanned our QR code accepts
     /// without asking. See `qr::handshake_signature`.
     qr_key: Option<SigningKey>,
+    /// True only on the direct LAN TCP path.
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    measure_shared_speed: bool,
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+const LAN_FALLBACK_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+fn is_early_peer_drop(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        })
+    })
+}
+
+/// Runs a LAN send, and after a failed hotspot attempt retries once after a
+/// short backoff when the peer drops the connection before any prompt is sent.
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+async fn send_lan_with_retry<F, Fut>(
+    after_hotspot_failure: bool,
+    ctk: &CancellationToken,
+    attempt: F,
+) -> Result<(), anyhow::Error>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<(), (anyhow::Error, bool)>>,
+{
+    send_lan_with_retry_inner(after_hotspot_failure, LAN_FALLBACK_BACKOFF, ctk, attempt).await
+}
+
+#[cfg(all(feature = "experimental", target_os = "linux"))]
+async fn send_lan_with_retry_inner<F, Fut>(
+    after_hotspot_failure: bool,
+    backoff: std::time::Duration,
+    ctk: &CancellationToken,
+    mut attempt: F,
+) -> Result<(), anyhow::Error>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = Result<(), (anyhow::Error, bool)>>,
+{
+    // On the first attempt after a hotspot failure, suppress emitting
+    // `Disconnected` to the UI if an early drop happens so we can retry once.
+    match attempt(after_hotspot_failure).await {
+        Ok(()) => Ok(()),
+        Err((err, retryable)) if after_hotspot_failure && retryable && is_early_peer_drop(&err) => {
+            debug!(
+                "{INNER_NAME}: LAN fallback dropped before prompt; retrying in {} ms",
+                backoff.as_millis()
+            );
+            tokio::select! {
+                _ = ctk.cancelled() => return Ok(()),
+                () = tokio::time::sleep(backoff) => {}
+            }
+            attempt(false).await.map_err(|(e, _)| e)
+        }
+        Err((err, _)) => Err(err),
+    }
 }
 
 impl TcpServer {
@@ -222,7 +288,11 @@ impl TcpServer {
                     break;
                 }
                 Some(i) = self.connect_receiver.recv() => {
-                    info!("{INNER_NAME}: connect_receiver: got {:?}", i);
+                    let payload_kind = match &i.ob {
+                        OutboundPayload::Files(files) => format!("{} file(s)", files.len()),
+                        OutboundPayload::Text(_) => "text".to_owned(),
+                    };
+                    debug!("{INNER_NAME}: connect_receiver: queued {payload_kind}");
 
                     // Spawned, like the inbound branch below, because a send is
                     // an entire transfer long. Awaited here it held the whole
@@ -390,8 +460,12 @@ impl TcpServer {
         // Bluetooth often sees a phone before the network does. Once both have,
         // Bluetooth is only the way to the phone's hotspot, decided below.
         #[cfg(all(feature = "experimental", target_os = "linux"))]
-        let si = match crate::hdl::network_address(&si.name) {
-            Some(addr) if si.addr.starts_with("ble:") => {
+        let si = match si
+            .addr
+            .strip_prefix("ble:")
+            .and_then(|bt| crate::hdl::network_address(&si.name, bt))
+        {
+            Some(addr) => {
                 info!("{INNER_NAME}: it is on the network too, at {addr}");
                 SendInfo { addr, ..si }
             }
@@ -417,14 +491,19 @@ impl TcpServer {
             return Self::send_over_ble(endpoint_id, sender, ctk, si, channel, over, qr_key).await;
         }
 
+        let mut after_hotspot_failure = false;
         // A large file to a phone on a slow band goes over the phone's own
         // hotspot, which it offers only when the send starts over Bluetooth.
         #[cfg(all(feature = "experimental", target_os = "linux"))]
         if let OutboundPayload::Files(files) = &si.ob {
-            if let Some(address) = crate::hdl::direct_address(&si.name, files).await {
+            let address = tokio::select! {
+                address = crate::hdl::direct_address(&si.name, &si.addr, files) => address,
+                () = ctk.cancelled() => return Ok(()),
+            };
+            if let Some(address) = address {
                 let _adv = crate::hdl::AdvertisePause::new();
                 let _pause = crate::hdl::DiscoveryPause::new();
-                match crate::hdl::open_fast_by_address(&address, &ctk).await {
+                match crate::hdl::open_fast_by_address(&address, true, &ctk).await {
                     Ok(channel) => {
                         // Only the hotspot: the shared network is what this
                         // is here to avoid.
@@ -446,6 +525,7 @@ impl TcpServer {
                             Err(e) if is_no_direct_link(&e) => {
                                 info!("{INNER_NAME}: {e:#}; starting again over the network");
                                 crate::hdl::note_failure(&si.name);
+                                after_hotspot_failure = true;
                             }
                             sent => return sent,
                         }
@@ -458,13 +538,48 @@ impl TcpServer {
         // A Bluetooth scan takes airtime from the Wi-Fi beside it.
         #[cfg(feature = "experimental")]
         let _pause = crate::hdl::DiscoveryPause::new();
-        let socket = TcpStream::connect(si.addr.clone()).await?;
-        tune_for_sending(&socket)?;
-        let options = OutboundOptions {
-            qr_key,
-            ..Default::default()
-        };
-        Self::drive_outbound(endpoint_id, sender, ctk, si, socket, options).await
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        {
+            return send_lan_with_retry(after_hotspot_failure, &ctk, |suppress_early_disconnect| {
+                let sender = sender.clone();
+                let ctk = ctk.clone();
+                let si = si.clone();
+                let qr_key = qr_key.clone();
+                async move {
+                    let socket = TcpStream::connect(si.addr.clone())
+                        .await
+                        .map_err(|e| (anyhow::Error::from(e), true))?;
+                    tune_for_sending(&socket).map_err(|e| (anyhow::Error::from(e), true))?;
+                    let options = OutboundOptions {
+                        qr_key,
+                        measure_shared_speed: true,
+                        ..Default::default()
+                    };
+                    Self::drive_outbound_checked(
+                        endpoint_id,
+                        sender,
+                        ctk,
+                        si,
+                        socket,
+                        options,
+                        suppress_early_disconnect,
+                    )
+                    .await
+                }
+            })
+            .await;
+        }
+        #[cfg(not(all(feature = "experimental", target_os = "linux")))]
+        {
+            let _ = after_hotspot_failure;
+            let socket = TcpStream::connect(si.addr.clone()).await?;
+            tune_for_sending(&socket)?;
+            let options = OutboundOptions {
+                qr_key,
+                ..Default::default()
+            };
+            Self::drive_outbound(endpoint_id, sender, ctk, si, socket, options).await
+        }
     }
 
     /// Send over an open BLE channel, and off it as soon as the peer offers one
@@ -537,6 +652,7 @@ impl TcpServer {
                 chunk_size: Some(8 * 1024),
                 upgrade_sinks,
                 qr_key,
+                ..Default::default()
             },
         )
         .await
@@ -552,6 +668,26 @@ impl TcpServer {
         stream: S,
         options: OutboundOptions,
     ) -> Result<(), anyhow::Error>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::drive_outbound_checked(endpoint_id, sender, ctk, si, stream, options, false)
+            .await
+            .map_err(|(e, _)| e)
+    }
+
+    /// Same as `drive_outbound`, also reporting whether a failure occurred
+    /// before any introduction/prompt was sent (so a fallback retry cannot
+    /// duplicate prompts or file delivery).
+    async fn drive_outbound_checked<S>(
+        endpoint_id: [u8; 4],
+        sender: Sender<ChannelMessage>,
+        ctk: CancellationToken,
+        si: SendInfo,
+        stream: S,
+        options: OutboundOptions,
+        suppress_early_disconnect: bool,
+    ) -> Result<(), (anyhow::Error, bool)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
@@ -574,6 +710,8 @@ impl TcpServer {
         if let Some(n) = options.chunk_size {
             or.set_chunk_size(n);
         }
+        #[cfg(all(feature = "experimental", target_os = "linux"))]
+        or.set_measure_shared_speed(options.measure_shared_speed);
         if let Some(key) = options.qr_key {
             or.set_qr_key(key);
         }
@@ -594,10 +732,11 @@ impl TcpServer {
         }
 
         // Send connection request
-        or.send_connection_request().await?;
+        or.send_connection_request().await.map_err(|e| (e, true))?;
         // Send UKEY init
-        or.send_ukey2_client_init().await?;
+        or.send_ukey2_client_init().await.map_err(|e| (e, true))?;
 
+        let mut early_err: Option<(anyhow::Error, bool)> = None;
         loop {
             tokio::select! {
                 _ = ctk.cancelled() => {
@@ -609,8 +748,17 @@ impl TcpServer {
                         match e.downcast_ref() {
                             Some(AppError::NotAnError) => break,
                             // Not the end: `connect` sends another way.
-                            Some(AppError::NoDirectLink) => return Err(e),
+                            Some(AppError::NoDirectLink) => return Err((e, false)),
                             None => {
+                                let before_prompt = matches!(
+                                    or.state.state,
+                                    State::Initial
+                                        | State::SentUkeyClientInit
+                                        | State::SentUkeyClientFinish
+                                        | State::SentConnectionResponse
+                                        | State::SentPairedKeyEncryption
+                                        | State::SentPairedKeyResult
+                                );
                                 // Report a failure in State::Initial too.
                                 //
                                 // Staying quiet is right for the *inbound*
@@ -621,7 +769,12 @@ impl TcpServer {
                                 // and then closes - a phone advertising Nearby
                                 // but not on the receiving screen - failed with
                                 // nothing shown at all.
-                                if or.state.state != State::Finished && or.state.state != State::Cancelled {
+                                if or.state.state != State::Finished
+                                    && or.state.state != State::Cancelled
+                                    && !(suppress_early_disconnect
+                                        && before_prompt
+                                        && is_early_peer_drop(&e))
+                                {
                                     // `si.id`, not `si.addr`. Every other message
                                     // about this transfer - all the progress
                                     // updates from OutboundRequest - is keyed on
@@ -644,6 +797,9 @@ impl TcpServer {
                                     debug!("{INNER_NAME}: client disconnected after {:?}: {e}", or.state.state);
                                 } else {
                                     error!("{INNER_NAME}: error while handling client: {e} ({:?})", or.state.state);
+                                    if before_prompt {
+                                        early_err = Some((e, true));
+                                    }
                                 }
                                 break;
                             }
@@ -662,7 +818,10 @@ impl TcpServer {
         ))]
         or.cleanup_upgrade().await;
 
-        Ok(())
+        match early_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -734,5 +893,94 @@ mod tests {
         let code = 9;
         let e = std::io::Error::from_raw_os_error(code);
         assert_eq!(classify_accept_error(&e), AcceptError::Fatal);
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    #[tokio::test]
+    async fn lan_fallback_retries_once_after_early_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let ctk = CancellationToken::new();
+        let res = send_lan_with_retry_inner(
+            true,
+            std::time::Duration::from_millis(20),
+            &ctk,
+            |suppress| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(suppress, n == 0);
+                async move {
+                    if n == 0 {
+                        Err((
+                            anyhow::Error::from(std::io::Error::from(
+                                std::io::ErrorKind::UnexpectedEof,
+                            )),
+                            true,
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    #[tokio::test]
+    async fn lan_fallback_does_not_retry_after_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let ctk = CancellationToken::new();
+        let res = send_lan_with_retry_inner(
+            true,
+            std::time::Duration::from_millis(20),
+            &ctk,
+            |_suppress| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err((
+                        anyhow::Error::from(std::io::Error::from(
+                            std::io::ErrorKind::UnexpectedEof,
+                        )),
+                        false,
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(all(feature = "experimental", target_os = "linux"))]
+    #[tokio::test]
+    async fn lan_fallback_backoff_respects_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let ctk = CancellationToken::new();
+        let cancel_soon = ctk.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancel_soon.cancel();
+        });
+        let start = std::time::Instant::now();
+        let res =
+            send_lan_with_retry_inner(true, std::time::Duration::from_secs(5), &ctk, |_suppress| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err((
+                        anyhow::Error::from(std::io::Error::from(
+                            std::io::ErrorKind::UnexpectedEof,
+                        )),
+                        true,
+                    ))
+                }
+            })
+            .await;
+        assert!(res.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

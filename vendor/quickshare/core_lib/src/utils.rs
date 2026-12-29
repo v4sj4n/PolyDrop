@@ -424,7 +424,8 @@ pub fn sanitize_file_name(name: &str) -> String {
         stem.to_ascii_uppercase().as_str(),
         "CON" | "PRN" | "AUX" | "NUL"
     ) || (stem.len() == 4
-        && (stem[..3].eq_ignore_ascii_case("COM") || stem[..3].eq_ignore_ascii_case("LPT"))
+        && (stem.as_bytes()[..3].eq_ignore_ascii_case(b"COM")
+            || stem.as_bytes()[..3].eq_ignore_ascii_case(b"LPT"))
         && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         clean.insert(0, '_');
@@ -441,12 +442,15 @@ pub fn sanitize_file_name(name: &str) -> String {
 pub fn create_unique_file(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let mut candidate = dir.join(name);
     let mut counter = 0u32;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match options.open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 counter += 1;
@@ -862,6 +866,7 @@ mod tests {
 
     #[test]
     fn sanitize_file_name_keeps_only_the_last_component() {
+        assert_eq!(sanitize_file_name("🌊.jpg"), "🌊.jpg");
         assert_eq!(sanitize_file_name("photo.jpg"), "photo.jpg");
         assert_eq!(
             sanitize_file_name("../../.config/autostart/x.desktop"),

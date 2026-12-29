@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 
+use super::radio::{Boost, Link};
 use super::{Decision, Update, display_name};
 use crate::service::Shared;
 use crate::state::{ANSWER_SECONDS, Request};
@@ -74,6 +75,8 @@ async fn serve(
     id: &str,
     updates: &mpsc::Sender<Update>,
 ) -> Result<()> {
+    let mut link = Link::new(&stream);
+    let mut boost = None;
     let mut tls = timeout(Duration::from_secs(10), tls.accept(stream)).await??;
     let mut config = Config::new(shared.lock().device_name.clone());
     config.ask_timeout = Duration::from_secs(ANSWER_SECONDS + 1);
@@ -110,6 +113,7 @@ async fn serve(
                     ensure!(accepted, "Unapproved AirDrop upload");
                     let dir = shared.lock().config.download_dir();
                     staging = Some(Staging::new(&dir).await?);
+                    boost = link.take().map(Boost::new);
                 }
                 Event::CreateDir(_) => bail!("Folders are unsupported"),
                 Event::CreateFile(path) => {
@@ -125,6 +129,7 @@ async fn serve(
                 Event::UploadComplete => {
                     let paths: Vec<PathBuf> = staging.take().unwrap().finish().await?;
                     conn.finish_upload(Ok(()));
+                    drop(boost.take());
                     let paths = paths
                         .into_iter()
                         .map(|p| p.to_string_lossy().into_owned())

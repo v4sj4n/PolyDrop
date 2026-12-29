@@ -344,10 +344,11 @@ pub fn parse_peer_advertisement(adv: &[u8]) -> Option<PeerAdvertisement> {
     if first & 0x02 != 0 {
         parse_fast_advertisement(adv)
     } else {
-        parse_full_advertisement(adv).map(|(name, device_type)| PeerAdvertisement {
+        let (name, device_type) = parse_full_advertisement(adv)?;
+        Some(PeerAdvertisement {
             name: Some(name),
             device_type,
-            endpoint_id: [0; 4],
+            endpoint_id: adv.get(12..16)?.try_into().ok()?,
         })
     }
 }
@@ -525,6 +526,10 @@ mod tests {
     #[test]
     fn header_matches_google_layout() {
         let full = build_full_receiver_advertisement(b"NX8G", 3, "AaronPC", None);
+        assert_eq!(
+            parse_peer_advertisement(&full).unwrap().endpoint_id,
+            *b"NX8G"
+        );
         let header = build_advertisement_header(&full, None);
 
         // Small enough to reach the phone from Windows, which the 26-byte fast

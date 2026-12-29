@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use futures_util::stream::FuturesUnordered;
-use futures_util::{FutureExt, StreamExt, stream};
-use owly_airdrop::driver::sender::{Event, Payload, Sender};
+use futures_util::{FutureExt, StreamExt};
+use owly_airdrop::driver::sender::{Event, Sender};
 use owly_airdrop::proto::mdns::{
     MAX_MESSAGE, MDNS_PORT, Message, Name, Question, RData, SUPPORTS_MIXED_TYPES, rtype,
 };
@@ -17,11 +17,12 @@ use owly_airdrop::proto::sender::{Config, Outcome};
 use polydrop_dbus::{AIRDROP, Device, TransferState};
 use tokio::net::UdpSocket;
 use tokio::process::Command;
-use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 use tracing::debug;
 
-use super::{Update, radio};
+use super::Update;
+use super::radio::{self, Boost};
 
 fn endpoint(row: &str, index: u32) -> Option<SocketAddrV6> {
     let addr = row.split_whitespace().last()?.strip_prefix('[')?;
@@ -60,19 +61,19 @@ fn keep_recent(listed: &mut HashMap<String, (Device, u8)>, found: Vec<Device>) -
 /// asking sooner by themselves.
 const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub fn sender(name: String) -> Result<Sender> {
+pub fn config(name: String) -> Result<Config> {
     // Omdrop uses the interface MAC without separators as the DNS-SD service ID.
     let mac = std::fs::read_to_string("/sys/class/net/awdl0/address")?;
     let mut config = Config::new(name, mac.trim().replace(':', ""));
     config.ask_timeout = ASK_TIMEOUT;
-    Ok(Sender::new(config)?)
+    Ok(config)
 }
 
 /// The port of Apple devices.
 const AIRDROP_PORT: u16 = 8770;
 
 /// Flags of a peer that reads gzip archives, for one that did not tell.
-const GZIP_ONLY: u32 = SUPPORTS_MIXED_TYPES;
+pub const GZIP_ONLY: u32 = SUPPORTS_MIXED_TYPES;
 
 /// What a peer announces about its AirDrop service.
 #[derive(Debug, PartialEq)]
@@ -122,9 +123,9 @@ async fn ask_service(peer: SocketAddrV6) -> Option<Announced> {
     socket.connect(to).await.ok()?;
     let mut answer = vec![0; MAX_MESSAGE];
     // The radios are not always on the same channel, so one question can get lost.
-    for _ in 0..4 {
+    for _ in 0..10 {
         let _ = socket.send(&question).await;
-        if let Ok(Ok(length)) = timeout(Duration::from_secs(1), socket.recv(&mut answer)).await
+        if let Ok(Ok(length)) = timeout(Duration::from_millis(400), socket.recv(&mut answer)).await
             && let Some(service) = announced(&answer[..length])
         {
             return Some(service);
@@ -189,95 +190,165 @@ async fn reach(sender: &Sender, usual: SocketAddrV6) -> Result<Device, String> {
     Err(reasons.join("; "))
 }
 
-pub async fn search(index: u32, updates: mpsc::Sender<Update>) -> Result<()> {
-    let sender = sender(String::new())?;
-    // Wake devices set to Everyone without loading any Apple contact record.
-    let _advert = Command::new("/usr/lib/omdrop/ble-airdrop-adv.py")
-        .args(["--hashes", "0000000000000000", "--seconds", "600"])
+/// Tells devices nearby over Bluetooth that someone is about to send, until it
+/// is dropped or `WAKE` is over. Apple devices only answer after that. A Galaxy
+/// leaves its own Wi-Fi within a second and returns about 15 seconds after the
+/// signal ends, so it must not last longer than someone needs to pick a device.
+pub async fn wake() {
+    // Devices set to Everyone, without loading any Apple contact record.
+    let advert = Command::new("/usr/lib/omdrop/ble-airdrop-adv.py")
+        .args(["--hashes", "0000000000000000", "--seconds"])
+        .arg(WAKE.as_secs().to_string())
         .kill_on_drop(true)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .ok();
+        .spawn();
+    if let Ok(mut advert) = advert {
+        let _ = timeout(WAKE, advert.wait()).await;
+    }
+}
+
+const WAKE: Duration = Duration::from_secs(120);
+
+/// How often to look for new peers, and how long one round of questions lasts
+/// at least.
+const LOOK: Duration = Duration::from_secs(1);
+const ROUND: Duration = Duration::from_secs(3);
+
+async fn peers(index: u32) -> Result<Vec<SocketAddrV6>> {
+    let output = timeout(
+        Duration::from_secs(10),
+        Command::new(radio::PEERS)
+            .arg("--list")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    ensure!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "Cannot read AirDrop peers."
+    );
+    let rows = String::from_utf8_lossy(&output.stdout);
+    Ok(rows
+        .lines()
+        .filter_map(|row| endpoint(row, index))
+        .collect())
+}
+
+pub async fn search(index: u32, updates: mpsc::Sender<Update>) -> Result<()> {
+    let sender = Sender::new(config(String::new())?)?;
     // Why each peer in range is not listed. Logged when it changes.
     let mut unlisted: HashMap<SocketAddrV6, String> = HashMap::new();
     let mut listed = HashMap::new();
     loop {
-        let output = timeout(
-            Duration::from_secs(10),
-            Command::new(radio::PEERS)
-                .arg("--list")
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await??;
-        ensure!(
-            matches!(output.status.code(), Some(0 | 1)),
-            "Cannot read AirDrop peers."
-        );
-        let rows = String::from_utf8_lossy(&output.stdout);
-        let peers: Vec<_> = rows
-            .lines()
-            .filter_map(|row| endpoint(row, index))
-            .take(32)
-            .collect();
-        let mut results = stream::iter(peers)
-            .map(|addr| {
-                let sender = &sender;
-                async move { reach(sender, addr).await.map_err(|reason| (addr, reason)) }
-            })
-            .buffer_unordered(8);
+        // Asking everyone nearby takes time away from the file.
+        while radio::boosted().await {
+            sleep(LOOK).await;
+        }
+        let started = Instant::now();
+        let mut look = interval(LOOK);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut asked = HashSet::new();
+        let mut answers = FuturesUnordered::new();
         let mut found = Vec::new();
         let mut missing = HashMap::new();
-        while let Some(result) = results.next().await {
-            match result {
-                Ok(device) => found.push(device),
-                Err((addr, reason)) => {
-                    if unlisted.get(&addr) != Some(&reason) {
-                        debug!("No answer from AirDrop peer {addr}: {reason}");
+        // One that is slow to answer does not hold up one that just arrived.
+        while !answers.is_empty() || started.elapsed() < ROUND {
+            tokio::select! {
+                _ = look.tick() => {
+                    for addr in peers(index).await? {
+                        if asked.len() < 32 && asked.insert(addr) {
+                            let sender = &sender;
+                            answers.push(async move {
+                                reach(sender, addr).await.map_err(|reason| (addr, reason))
+                            });
+                        }
                     }
-                    missing.insert(addr, reason);
+                }
+                Some(result) = answers.next() => match result {
+                    Ok(device) => {
+                        if !listed.contains_key(&device.id) {
+                            let mut preview = listed.clone();
+                            let mut current = found.clone();
+                            current.push(device.clone());
+                            updates.send(Update::Devices(keep_recent(&mut preview, current))).await?;
+                        }
+                        found.push(device);
+                    }
+                    Err((addr, reason)) => {
+                        if unlisted.get(&addr) != Some(&reason) {
+                            debug!("No answer from AirDrop peer {addr}: {reason}");
+                        }
+                        missing.insert(addr, reason);
+                    }
                 }
             }
         }
         unlisted = missing;
         let devices = keep_recent(&mut listed, found);
         updates.send(Update::Devices(devices)).await?;
-        sleep(Duration::from_secs(3)).await;
     }
 }
 
+/// Anything smaller has arrived before the radio has switched.
+const WORTH_A_BOOST: u64 = 2_000_000;
+
 pub async fn send(
-    sender: Sender,
+    config: Config,
     addr: SocketAddrV6,
     paths: Vec<String>,
     size: u64,
     id: String,
     updates: mpsc::Sender<Update>,
 ) {
-    let payload = Payload::Files(paths.into_iter().map(Into::into).collect());
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let transfer = async {
-        // Apple devices take any archive. The others tell which kinds they can
-        // read, and Android cannot read Apple's own.
-        let flags = if addr.port() == AIRDROP_PORT {
+    // Apple devices take any archive. The others tell which kinds they can
+    // read, and Android cannot read Apple's own.
+    let flags = async {
+        if addr.port() == AIRDROP_PORT {
             0
         } else {
             ask_service(addr)
                 .await
+                .filter(|service| service.port == addr.port())
                 .map(|service| service.flags)
                 .filter(|flags| *flags != 0)
                 .unwrap_or(GZIP_ONLY)
-        };
-        sender.send(addr, &payload, flags, Some(tx)).await
+        }
     };
+    upload(config, addr, paths, size, id, updates, flags).await;
+}
+
+/// The part of [`send`] that knows what the receiver can read.
+pub async fn upload(
+    config: Config,
+    addr: SocketAddrV6,
+    paths: Vec<String>,
+    size: u64,
+    id: String,
+    updates: mpsc::Sender<Update>,
+    flags: impl Future<Output = u32>,
+) {
+    let paths = paths.into_iter().map(Into::into).collect();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (link, connected) = oneshot::channel();
+    let mut connected = Some(connected);
+    let transfer = super::upload::send(&config, addr, paths, flags, tx, link);
     tokio::pin!(transfer);
+    let mut boost = None;
     let result = loop {
         tokio::select! {
             biased;
             Some(event) = rx.recv() => {
                 let update = match event {
-                    Event::Accepted => Update::Started(id.clone()),
+                    Event::Accepted => {
+                        if size >= WORTH_A_BOOST {
+                            boost = connected
+                                .take()
+                                .and_then(|mut link| link.try_recv().ok())
+                                .map(Boost::new);
+                        }
+                        Update::Started(id.clone())
+                    }
                     Event::Progress(p) => {
                         // Wire progress counts compressed bytes.
                         let done = (u128::from(size) * u128::from(p.sent) / u128::from(p.total.max(1))) as u64;
@@ -289,11 +360,12 @@ pub async fn send(
             result = &mut transfer => break result,
         }
     };
+    drop(boost);
     let state = match result {
         Ok(Outcome::Delivered) => TransferState::Completed,
         Ok(Outcome::Declined) => TransferState::Declined,
         Err(e) => {
-            debug!("AirDrop transfer {id} to {addr} failed: {e}");
+            debug!("AirDrop transfer {id} to {addr} failed: {e:#}");
             TransferState::Failed
         }
         _ => TransferState::Failed,

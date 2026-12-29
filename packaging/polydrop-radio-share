@@ -1,0 +1,97 @@
+#!/usr/bin/bash -p
+# Decides how much of the Wi-Fi adapter's time AirDrop (AWDL) gets.
+#
+#   warm     before a session: turn the radio on, so that omdrop-awdl's first
+#            test of it passes. That saves about 13 seconds.
+#   fast     while a file is on its way: nearly all time slots on channel 149
+#   normal   afterwards: back to omdrop-awdl's own schedule
+#
+# omdrop-awdl spends 11 of 16 time slots on the router's channel. A Galaxy S25
+# Ultra only answers on channel 149, so AirDrop had 4 slots and 5 MB/s. With 14
+# it had 22 MB/s, but the router then takes about 250 ms to answer instead of
+# 6. Hence only during a transfer.
+#
+# Runs as root through polkit, takes one of these three words and changes
+# awdl0 only. The Wi-Fi connection stays up.
+set -u
+umask 022
+export PATH=/usr/bin LC_ALL=C
+LIB=/usr/lib/omdrop
+IF=awdl0
+SAVED=/run/polydrop-awdl-schedule
+
+(( EUID == 0 )) || { echo "needs root" >&2; exit 2; }
+[[ $# == 1 && $1 == @(warm|fast|normal) ]] || { echo "usage: $0 warm|fast|normal" >&2; exit 2; }
+
+run=/run/awdl-discoverable
+[[ -d $run ]] || mkdir -m 755 "$run" || exit 3
+[[ -O $run && ! -L $run && ! -L $run/start.lock ]] || exit 3
+exec 8>>"$run/start.lock" || exit 3
+flock -w 5 8 || { echo "AirDrop is starting" >&2; exit 3; }
+
+iovar() { timeout 8 python3 -I "$LIB/brcm_iovar.py" -i "$IF" "$@" 8>&-; }
+
+# As hex: a header of 6 bytes, then channel and operating class of 16 slots.
+is_schedule() { [[ $1 =~ ^0f03[0-9a-f]{72}$ ]]; }
+schedule() {
+    local raw
+    raw=$(mktemp) || return 1
+    iovar get awdl_chan_seq -l 38 --raw "$raw" >/dev/null 2>&1
+    od -An -v -tx1 "$raw" | tr -d ' \n'
+    rm -f "$raw"
+}
+
+restore() {
+    local saved
+    [[ -f $SAVED ]] || return 0
+    saved=$(<"$SAVED")
+    if is_schedule "$saved"; then
+        iovar set awdl_chan_seq "$saved" >/dev/null || return 1
+    fi
+    rm -f "$SAVED"
+}
+
+visible() {
+    local status
+    status=$("$LIB/omdrop-discoverable" status --json 8>&-) || exit 3
+    [[ $status == '{"visible":true,'* ]]
+}
+
+case $1 in
+warm)
+    ! visible || { echo "AirDrop is in use" >&2; exit 3; }
+    if [[ ! -d /sys/class/net/$IF ]]; then
+        rm -f "$SAVED"    # a new interface gets omdrop-awdl's schedule
+        timeout 60 "$LIB/awdl-up" >/dev/null 8>&- || exit 1
+    fi
+    restore
+    ip link set "$IF" up
+    # A new awdl0 only transmits once AWDL has been switched off and on again.
+    iovar set awdl 01000000 >/dev/null
+    sleep 0.5
+    iovar set awdl 00000000 >/dev/null
+    sleep 0.5
+    iovar set awdl 01000000 >/dev/null || exit 1
+    sleep 1
+    ;;
+fast)
+    visible || { echo "AirDrop is not in use" >&2; exit 3; }
+    [[ ! -f $SAVED ]] || exit 0
+    old=$(schedule)
+    is_schedule "$old" || { echo "unexpected schedule" >&2; exit 1; }
+    new=${old:0:12}
+    for n in {0..15}; do
+        case $n in
+            8) new+=${old:44:4} ;;     # where Apple devices look for each other
+            14) new+=${old:12:4} ;;    # the router, which has the first slot
+            *) new+=9580 ;;            # channel 149, operating class 128
+        esac
+    done
+    printf '%s\n' "$old" >"$SAVED"
+    iovar set awdl_chan_seq "$new" >/dev/null || { restore; exit 1; }
+    ;;
+normal)
+    [[ -d /sys/class/net/$IF ]] || { rm -f "$SAVED"; exit 0; }
+    restore
+    ;;
+esac

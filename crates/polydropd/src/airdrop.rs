@@ -1,9 +1,11 @@
 //! One explicitly requested, time-limited AirDrop window on Aurora.
 //! Starting AWDL can take minutes. Never block the D-Bus command loop on it.
 
+mod archive;
 mod peer;
 mod radio;
 mod receive;
+mod upload;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddrV6;
@@ -55,6 +57,7 @@ pub struct AirDrop {
     pub incoming: HashMap<String, mpsc::UnboundedSender<Decision>>,
     outgoing: HashMap<String, JoinHandle<()>>,
     search: Option<JoinHandle<()>>,
+    wake: Option<JoinHandle<()>>,
     index: Option<u32>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
@@ -93,10 +96,27 @@ impl AirDrop {
     pub fn ready(&mut self, index: u32) {
         self.index = Some(index);
         self.refresh_search();
+        self.wake();
+    }
+
+    /// Makes devices nearby answer for the next two minutes, if anyone searches.
+    pub fn wake(&mut self) {
+        self.rest();
+        if self.search.is_some() {
+            self.wake = Some(tokio::spawn(peer::wake()));
+        }
+    }
+
+    /// Lets phones nearby return to their Wi-Fi.
+    pub fn rest(&mut self) {
+        if let Some(task) = self.wake.take() {
+            task.abort();
+        }
     }
 
     pub fn refresh_search(&mut self) {
         if self.clients.is_empty() {
+            self.rest();
             if let Some(task) = self.search.take() {
                 task.abort();
                 tracing::debug!("AirDrop search stopped");
@@ -126,7 +146,7 @@ impl AirDrop {
             .and_then(|s| s.parse::<SocketAddrV6>().ok())
             .filter(|addr| addr.ip().is_unicast_link_local() && Some(addr.scope_id()) == self.index)
             .ok_or_else(|| Error::NotFound("That AirDrop device is gone.".into()))?;
-        let sender = peer::sender(name).map_err(|e| Error::Unavailable(e.to_string()))?;
+        let config = peer::config(name).map_err(|e| Error::Unavailable(e.to_string()))?;
         let tx = self
             .tx
             .clone()
@@ -134,7 +154,7 @@ impl AirDrop {
         let id = transfer.id.clone();
         self.outgoing.insert(
             id.clone(),
-            tokio::spawn(peer::send(sender, addr, paths, transfer.size, id, tx)),
+            tokio::spawn(peer::send(config, addr, paths, transfer.size, id, tx)),
         );
         Ok(())
     }
@@ -192,9 +212,19 @@ async fn window(
     if stopped.try_recv().is_ok() {
         return Ok(());
     }
+    // Each try disturbs Wi-Fi for minutes.
+    if let Some(reason) = radio::previous_failure() {
+        bail!(reason);
+    }
     let started = tokio::select! {
         biased;
         _ = &mut *stopped => None,
+        reason = radio::failure() => {
+            if let Err(e) = radio::stop().await {
+                tracing::warn!("{e:#}");
+            }
+            bail!(reason);
+        }
         result = timeout(Duration::from_secs(240), radio::start(seconds)) => Some(result),
     };
     let result = match started {
@@ -301,16 +331,21 @@ mod tests {
                 }
             }
         });
-        let sender = || Sender::new(sender::Config::new("Phone", "012345abcdef")).unwrap();
+        let config = || sender::Config::new("Phone", "012345abcdef");
         for name in ["Desk", "New name"] {
             shared.lock().device_name = name.into();
-            let peer = sender().discover(addr).await.unwrap().unwrap();
+            let peer = Sender::new(config())
+                .unwrap()
+                .discover(addr)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(peer.computer_name, name);
         }
         for accept in [false, true] {
             let send_id = format!("send-{accept}");
             tasks.spawn(peer::send(
-                sender(),
+                config(),
                 addr,
                 vec![source.to_string_lossy().into_owned()],
                 bytes.len() as u64,
@@ -359,6 +394,89 @@ mod tests {
         }
         while let Some(task) = tasks.join_next().await {
             task.unwrap();
+        }
+    }
+
+    /// How long the other device waits for its prompt, and for the file, when
+    /// the radio is not the limit. Prints, because it depends on the machine:
+    /// `cargo test --release -p polydropd loopback_speed -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a measurement, and only meaningful in a release build"]
+    async fn loopback_speed() {
+        const SIZE: usize = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let mut random = 1u64;
+        let video: Vec<u8> = (0..1 << 17)
+            .flat_map(|_| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random.to_le_bytes()
+            })
+            .collect();
+        let line = b"The quick brown fox jumps over the lazy dog 0123456789.\n";
+        let text: Vec<u8> = (0..1usize << 20)
+            .map(|i| line[(i + i / 977) % line.len()])
+            .collect();
+        for (name, block) in [("video.mp4", video), ("log.txt", text)] {
+            let source = dir.path().join(name);
+            fs::write(&source, block.repeat(SIZE >> 20)).unwrap();
+            for flags in ["dvzip", "gzip"] {
+                let dest = dir.path().join("received");
+                let shared = Shared::new(State::new(
+                    Config {
+                        download_dir: Some(dest.clone()),
+                        ..Default::default()
+                    },
+                    "Desk".into(),
+                ));
+                let tls = acceptor().unwrap();
+                let listener = TcpListener::bind("[::1]:0").await.unwrap();
+                let std::net::SocketAddr::V6(addr) = listener.local_addr().unwrap() else {
+                    unreachable!()
+                };
+                let (tx, mut rx) = mpsc::channel(64);
+                tokio::spawn({
+                    let tx = tx.clone();
+                    async move {
+                        let (socket, _) = listener.accept().await.unwrap();
+                        receive::connection(socket, tls, shared, "in".into(), tx).await;
+                    }
+                });
+                let start = std::time::Instant::now();
+                tokio::spawn(peer::upload(
+                    sender::Config::new("Phone", "012345abcdef"),
+                    addr,
+                    vec![source.to_string_lossy().into_owned()],
+                    SIZE as u64,
+                    "out".into(),
+                    tx,
+                    std::future::ready(if flags == "gzip" { peer::GZIP_ONLY } else { 0 }),
+                ));
+                let mut asked = Duration::ZERO;
+                let mut ends = 0;
+                while ends < 2 {
+                    match rx.recv().await.unwrap() {
+                        Update::Request(_, reply) => {
+                            asked = start.elapsed();
+                            reply.send(Decision::Accept).unwrap();
+                        }
+                        Update::Ended(_, state, _) => {
+                            assert_eq!(state, TransferState::Completed);
+                            ends += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                let total = start.elapsed();
+                println!("{name} {flags}: prompt after {asked:.2?}, done after {total:.2?}");
+                assert_eq!(
+                    fs::read(dest.join(name)).unwrap(),
+                    fs::read(&source).unwrap()
+                );
+                fs::remove_dir_all(dest).unwrap();
+            }
+            fs::remove_file(source).unwrap();
         }
     }
 }

@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = linux-aurora
+Target = linux-aurora-headers
+
+[Action]
+Description = Checking whether linux-aurora includes the AWDL carrier fix (#8039)...
+When = PostTransaction
+Exec = /usr/lib/polydrop/polydrop-check-awdl-patch --hook
+NeedsTargets

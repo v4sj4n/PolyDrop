@@ -8,71 +8,10 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::progress::Progress;
 use gpui_component::{ActiveTheme, Icon, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
-use polydrop_dbus::{QUICK_SHARE, Transfer, TransferState, protocol_name};
+use polydrop_client::{Action, comparison_code, status};
+use polydrop_dbus::{Transfer, TransferState, protocol_name};
 
-use crate::client::Action;
 use crate::window::{Window, card, clipped, heading};
-
-fn size(bytes: u64) -> String {
-    let bytes = bytes as f64;
-    if bytes >= 1e9 {
-        format!("{:.2} GB", bytes / 1e9)
-    } else if bytes >= 1e6 {
-        format!("{:.1} MB", bytes / 1e6)
-    } else {
-        format!("{:.0} KB", (bytes / 1e3).ceil())
-    }
-}
-
-/// Whether a large file is still on Bluetooth, where it starts while the
-/// computer joins the phone's own Wi-Fi. That speed says nothing about the rest.
-fn is_switching(t: &Transfer, speed: u64) -> bool {
-    t.protocol == QUICK_SHARE
-        && !t.is_incoming()
-        && t.size > 30_000_000
-        && t.done < 5_000_000
-        && speed < 1_000_000
-}
-
-/// One line that says what is going on and what to do about it.
-fn status(t: &Transfer, speed: Option<u64>) -> String {
-    let device = &t.device;
-    match (t.state(), t.is_incoming()) {
-        (TransferState::Waiting, true) => {
-            format!("{device} wants to send {}.", size(t.size))
-        }
-        (TransferState::Waiting, false) => format!("Accept on {device}."),
-        (TransferState::Transferring, _) => {
-            if is_switching(t, speed.unwrap_or(0)) {
-                return format!("Switching to {device}’s fast Wi-Fi…");
-            }
-            let mut line = format!("{} of {}", size(t.done), size(t.size));
-            if let Some(speed) = speed.filter(|s| *s > 0) {
-                line += &format!(", {}/s", size(speed));
-            }
-            line
-        }
-        (TransferState::Completed, true) => format!("Received from {device}, {}.", size(t.size)),
-        (TransferState::Completed, false) => format!("Sent to {device}, {}.", size(t.size)),
-        (state, _) => t.hint.clone().unwrap_or_else(|| {
-            match state {
-                TransferState::Declined => "Declined.",
-                TransferState::Cancelled => "Cancelled.",
-                TransferState::Expired => "Request expired.",
-                _ => "It did not work. Try again.",
-            }
-            .into()
-        }),
-    }
-}
-
-fn comparison_code(t: &Transfer) -> Option<&str> {
-    if t.state() == TransferState::Waiting {
-        t.code.as_deref()
-    } else {
-        None
-    }
-}
 
 impl Window {
     /// Keep requests and progress above discovery, with history below it.
@@ -190,72 +129,5 @@ impl Window {
                     }),
             )
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sizes_read_well() {
-        assert_eq!(size(0), "0 KB");
-        assert_eq!(size(1), "1 KB");
-        assert_eq!(size(2_500_000), "2.5 MB");
-        assert_eq!(size(1_500_000_000), "1.50 GB");
-    }
-
-    #[test]
-    fn a_request_shows_the_code_to_compare() {
-        let t = Transfer {
-            direction: "incoming".into(),
-            device: "Galaxy".into(),
-            state: "waiting".into(),
-            size: 1_000_000,
-            code: Some("1234".into()),
-            ..Default::default()
-        };
-        assert_eq!(status(&t, None), "Galaxy wants to send 1.0 MB.");
-        assert_eq!(comparison_code(&t), Some("1234"));
-        let mut outgoing = t;
-        outgoing.direction = "outgoing".into();
-        assert_eq!(comparison_code(&outgoing), Some("1234"));
-        outgoing.state = "transferring".into();
-        assert_eq!(comparison_code(&outgoing), None);
-    }
-
-    #[test]
-    fn a_large_file_says_that_it_waits_for_the_fast_link() {
-        let mut t = Transfer {
-            protocol: QUICK_SHARE.into(),
-            direction: "outgoing".into(),
-            device: "Galaxy".into(),
-            state: "transferring".into(),
-            size: 100_000_000,
-            done: 1_000_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            status(&t, Some(150_000)),
-            "Switching to Galaxy’s fast Wi-Fi…"
-        );
-        // Over the router, or once it has switched.
-        assert_eq!(status(&t, Some(4_000_000)), "1.0 MB of 100.0 MB, 4.0 MB/s");
-        t.done = 50_000_000;
-        assert_eq!(status(&t, Some(150_000)), "50.0 MB of 100.0 MB, 150 KB/s");
-        // A small file goes over whatever is there.
-        t.size = 10_000_000;
-        t.done = 1_000_000;
-        assert_eq!(status(&t, Some(150_000)), "1.0 MB of 10.0 MB, 150 KB/s");
-    }
-
-    #[test]
-    fn a_failure_shows_its_reason() {
-        let t = Transfer {
-            state: "failed".into(),
-            hint: Some("The connection was lost.".into()),
-            ..Default::default()
-        };
-        assert_eq!(status(&t, None), "The connection was lost.");
     }
 }

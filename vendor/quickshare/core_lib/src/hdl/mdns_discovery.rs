@@ -78,8 +78,6 @@ impl MDnsDiscovery {
 
     pub async fn run(self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("MDnsDiscovery: service starting");
-        #[cfg(all(feature = "experimental", target_os = "linux"))]
-        tokio::spawn(crate::hdl::measure_scan());
 
         let service_type = "_FC9F5ED42C8A._tcp.local.";
         let receiver = self.daemon.browse(service_type)?;
@@ -178,6 +176,13 @@ impl MDnsDiscovery {
                                         {
                                             #[cfg(feature = "experimental")]
                                             crate::hdl::note_lan_peer(&dn);
+                                            #[cfg(all(feature = "experimental", target_os = "linux"))]
+                                            {
+                                                if let Some(old) = &peer.name {
+                                                    crate::hdl::forget_network_address(old, &peer.id, &fullname);
+                                                }
+                                                crate::hdl::note_network_address(&dn, &peer.id, &fullname);
+                                            }
                                             peer.name = Some(dn);
                                             let _ = self.sender.send(peer.clone());
                                         }
@@ -221,7 +226,7 @@ impl MDnsDiscovery {
                                         if let Some(name) =
                                             cache.get(&fullname).and_then(|peer| peer.name.as_ref())
                                         {
-                                            crate::hdl::note_network_address(name, None);
+                                            crate::hdl::forget_network_address(name, &id, &fullname);
                                         }
                                         cache.remove(&fullname);
                                         // A renamed peer comes back as a new service at
@@ -267,7 +272,7 @@ impl MDnsDiscovery {
                     if let Some(name) = &ei.name {
                         crate::hdl::note_lan_peer(name);
                         #[cfg(target_os = "linux")]
-                        crate::hdl::note_network_address(name, Some(&ei.id));
+                        crate::hdl::note_network_address(name, &ei.id, &fullname);
                     }
 
                     info!("ServiceResolved: Resolved a new service: {:?}", ei);

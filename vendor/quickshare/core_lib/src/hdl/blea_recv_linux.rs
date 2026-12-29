@@ -848,7 +848,7 @@ pub(super) async fn splice_upgraded(
     // before they switch. A phone that gives up closes the socket, which ends
     // the copy like any other ending, and the byte counts below show whether
     // it ever sent anything.
-    match tokio::io::copy_bidirectional(&mut sock, ours).await {
+    match tokio::io::copy_bidirectional_with_sizes(&mut sock, ours, 128 * 1024, 128 * 1024).await {
         Ok((from_phone, to_phone)) => {
             info!("{INNER_NAME}: upgraded socket closed ({from_phone} B in, {to_phone} B out)");
         }

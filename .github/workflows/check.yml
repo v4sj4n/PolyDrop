@@ -30,10 +30,21 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --no-deps --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo clippy --all-targets --no-deps --locked -- -D warnings
+      - run: cargo test --locked
       - name: Test the Quick Share engine
         run: cargo test --manifest-path vendor/quickshare/Cargo.toml -p rqs_lib --locked
+
+  # Arch has the GTK, libadwaita and Kirigami versions that these apps are tested with.
+  native-apps:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install system packages
+        run: pacman -Syu --noconfirm --needed base-devel git rust gtk4 libadwaita qt6-declarative qt6-svg kirigami
+      - uses: actions/checkout@v7
+      - run: cargo clippy -p polydrop-gtk -p polydrop-kde --all-targets --no-deps --locked -- -D warnings
+      - run: cargo test -p polydrop-gtk -p polydrop-kde --locked
 
   licenses:
     runs-on: ubuntu-24.04

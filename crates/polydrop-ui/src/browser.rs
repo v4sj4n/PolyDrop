@@ -16,8 +16,8 @@ use gpui_component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt, h_flex,
 use gpui_kit_assets::IconName;
 use polydrop_dbus::Device;
 
-use crate::client::Action;
 use crate::window::{Window, clipped};
+use polydrop_client::Action;
 
 #[derive(Debug, PartialEq)]
 struct Entry {

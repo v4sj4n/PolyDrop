@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The GNOME and KDE apps need GTK or Qt to build, so they are built by name.
+default-members = [
+    "crates/polydrop-cli",
+    "crates/polydrop-client",
+    "crates/polydrop-dbus",
+    "crates/polydrop-ui",
+    "crates/polydropd",
+]
 # The engine has a workspace of its own, and the phone tester is standalone.
 exclude = ["vendor/quickshare", "bench/phone-test"]
 
@@ -14,6 +22,7 @@ repository = "https://github.com/v4sj4n/PolyDrop"
 [workspace.dependencies]
 anyhow = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
+polydrop-client = { path = "crates/polydrop-client" }
 polydrop-dbus = { path = "crates/polydrop-dbus" }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"

@@ -89,6 +89,25 @@ impl State {
         ))
     }
 
+    /// The devices to offer. An Android phone in range of both protocols is left
+    /// out on AirDrop: Quick Share is about three times as fast, and AirDrop
+    /// makes a Galaxy leave its own Wi-Fi for the time it takes.
+    pub fn offered(&self) -> Vec<Device> {
+        let on_quick_share = |name: &str| {
+            self.devices
+                .iter()
+                .any(|d| d.protocol == QUICK_SHARE && d.problem.is_none() && d.name == name)
+        };
+        self.devices
+            .iter()
+            // Android picks a random port. Apple devices use 8770.
+            .filter(|d| {
+                d.protocol != AIRDROP || d.id.ends_with(":8770") || !on_quick_share(&d.name)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Lists an outgoing transfer. The engine uses the device ID for it.
     pub fn send(
         &mut self,
@@ -174,6 +193,18 @@ impl State {
             self.engine_id(id).map(str::to_owned)
         } else {
             Err(Error::NotFound(format!("No request {id} is waiting.")))
+        }
+    }
+
+    /// The router fallback is a new session with a new comparison code.
+    pub fn outgoing_prompt(&mut self, engine_id: &str, code: Option<String>) {
+        if let Some(transfer) = self.by_engine_id(engine_id)
+            && !transfer.is_incoming()
+            && transfer.done == 0
+        {
+            transfer.state = TransferState::Waiting.as_str().into();
+            transfer.hint = None;
+            transfer.code = code;
         }
     }
 
@@ -276,6 +307,36 @@ mod tests {
         assert!(state.transfers.is_empty());
     }
 
+    #[test]
+    fn a_phone_on_both_protocols_is_offered_on_quick_share() {
+        let mut state = State::new(Config::default(), "Desk".into());
+        let device = |id: &str, name: &str, protocol: &str| Device {
+            id: id.into(),
+            name: name.into(),
+            protocol: protocol.into(),
+            ..Default::default()
+        };
+        state.devices = vec![
+            device("airdrop:[fe80::1%6]:43361", "Galaxy", AIRDROP),
+            device("airdrop:[fe80::2%6]:8770", "Galaxy", AIRDROP),
+            device("airdrop:[fe80::3%6]:43361", "Pixel", AIRDROP),
+            device("10.0.0.2:5000", "Galaxy", QUICK_SHARE),
+        ];
+        let ids = |s: &State| s.offered().into_iter().map(|d| d.id).collect::<Vec<_>>();
+        // An Apple device of the same name is another device.
+        assert_eq!(
+            ids(&state),
+            [
+                "airdrop:[fe80::2%6]:8770",
+                "airdrop:[fe80::3%6]:43361",
+                "10.0.0.2:5000"
+            ]
+        );
+        // One that Quick Share cannot reach stays available on AirDrop.
+        state.devices[3].problem = Some("Join the same Wi-Fi.".into());
+        assert_eq!(ids(&state).len(), 4);
+    }
+
     const NOW: u64 = 1000;
 
     fn visible() -> State {
@@ -329,6 +390,26 @@ mod tests {
         assert_eq!(state.active(QUICK_SHARE), [quick.id]);
         assert!(state.airdrop_visibility.expire(NOW + 10));
         assert!(state.visibility.is_visible());
+    }
+
+    #[test]
+    fn a_second_prompt_restores_the_comparison_code() {
+        let mut state = visible();
+        let t = state.add(
+            "peer".into(),
+            Transfer {
+                direction: "outgoing".into(),
+                protocol: QUICK_SHARE.into(),
+                ..Default::default()
+            },
+        );
+        state.start(&t.id);
+        state.by_engine_id("peer").unwrap().hint = Some("Joining phone hotspot…".into());
+        state.outgoing_prompt("peer", Some("1234".into()));
+        let new = state.by_engine_id("peer").unwrap();
+        assert_eq!(new.state(), TransferState::Waiting);
+        assert_eq!(new.hint, None);
+        assert_eq!(new.code.as_deref(), Some("1234"));
     }
 
     #[test]

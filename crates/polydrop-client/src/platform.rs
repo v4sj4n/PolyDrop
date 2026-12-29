@@ -1,11 +1,9 @@
 //! Choose a nearby device's icon without changing its advertised type.
 
-use gpui_component::Icon;
-use gpui_kit_assets::IconName;
 use polydrop_dbus::{AIRDROP, Device, QUICK_SHARE};
 
-#[derive(Debug, PartialEq, Eq)]
-enum Platform {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
     Android,
     IPhone,
     IPad,
@@ -15,17 +13,23 @@ enum Platform {
     Other,
 }
 
-pub(super) fn icon(device: &Device) -> Icon {
-    let data: &[u8] = match platform(&device.kind, &device.name, &device.protocol) {
-        Platform::Android => include_bytes!("../../assets/devices/android.svg"),
-        Platform::IPhone => include_bytes!("../../assets/devices/iphone.svg"),
-        Platform::IPad => include_bytes!("../../assets/devices/ipad.svg"),
-        Platform::Windows => include_bytes!("../../assets/devices/windows.svg"),
-        Platform::MacOs => include_bytes!("../../assets/devices/macos.svg"),
-        Platform::Linux => include_bytes!("../../assets/devices/linux.svg"),
-        Platform::Other => return Icon::new(IconName::MonitorSmartphone),
-    };
-    Icon::default().data(data)
+impl Platform {
+    pub fn of(device: &Device) -> Self {
+        platform(&device.kind, &device.name, &device.protocol)
+    }
+
+    /// A white 20 by 20 icon, or none when only the form factor is known.
+    pub fn svg(self) -> Option<&'static [u8]> {
+        Some(match self {
+            Self::Android => include_bytes!("../assets/devices/android.svg"),
+            Self::IPhone => include_bytes!("../assets/devices/iphone.svg"),
+            Self::IPad => include_bytes!("../assets/devices/ipad.svg"),
+            Self::Windows => include_bytes!("../assets/devices/windows.svg"),
+            Self::MacOs => include_bytes!("../assets/devices/macos.svg"),
+            Self::Linux => include_bytes!("../assets/devices/linux.svg"),
+            Self::Other => return None,
+        })
+    }
 }
 
 fn platform(kind: &str, name: &str, protocol: &str) -> Platform {

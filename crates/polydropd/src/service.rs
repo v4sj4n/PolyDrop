@@ -52,6 +52,7 @@ pub enum Command {
     SetDownloadDir(String, Reply<()>),
     SetHistoryEnabled(bool, Reply<()>),
     SetQuickShareEnabled(bool, Reply<()>),
+    SetAllowUnencryptedHotspot(bool, Reply<()>),
     SetAirdropEnabled(bool, Reply<()>),
 }
 
@@ -295,6 +296,15 @@ impl Service {
             Command::SetQuickShareEnabled(enabled, reply) => {
                 let _ = reply.send(self.set_quick_share_enabled(enabled).await);
             }
+            Command::SetAllowUnencryptedHotspot(enabled, reply) => {
+                let mut config = self.state.lock().config.clone();
+                config.allow_unencrypted_hotspot = enabled;
+                let saved = self.save(config);
+                if saved.is_ok() {
+                    self.quick_share.set_allow_unencrypted_hotspot(enabled);
+                }
+                let _ = reply.send(saved);
+            }
             Command::SetAirdropEnabled(enabled, reply) => {
                 let _ = reply.send(self.set_airdrop_enabled(enabled).await);
             }
@@ -430,6 +440,7 @@ impl Service {
         if self.airdrop.running() {
             return Err(Error::Busy("An AirDrop session is already active.".into()));
         }
+        rqs_lib::set_airdrop_active(true);
         self.airdrop.start(self.state.clone(), seconds);
         self.state.lock().airdrop_status = "starting".into();
         self.signals.airdrop_status().await;
@@ -474,6 +485,7 @@ impl Service {
             }
             Update::Stopped(reason) => {
                 self.airdrop.stopped();
+                rqs_lib::set_airdrop_active(false);
                 let previous = self.state.lock().airdrop_status.clone();
                 let reason =
                     if reason.is_empty() && !matches!(previous.as_str(), "starting" | "stopping") {
@@ -524,6 +536,8 @@ impl Service {
             }
             Update::Started(id) => {
                 if self.state.lock().engine_id(&id).is_ok() {
+                    // The phone stays for the transfer without being called.
+                    self.airdrop.rest();
                     self.state.lock().start(&id);
                     self.transfers_changed().await;
                 }
@@ -535,7 +549,13 @@ impl Service {
             }
             Update::Ended(key, result, paths) => {
                 if let Some(id) = self.air_transfer(&key) {
+                    // One that did not arrive may be tried again.
+                    let again =
+                        result != TransferState::Completed && !key.starts_with("airdrop:in:");
                     self.end(&id, result, paths).await;
+                    if again && self.state.lock().active(AIRDROP).is_empty() {
+                        self.airdrop.wake();
+                    }
                 }
             }
         }
@@ -596,6 +616,9 @@ impl Service {
                 self.airdrop.clients.remove(&client);
             }
             self.airdrop.refresh_search();
+            if on {
+                self.airdrop.wake();
+            }
             if self.airdrop.clients.is_empty() {
                 self.state.lock().devices.retain(|d| d.protocol != AIRDROP);
                 self.devices_changed().await;
@@ -827,18 +850,24 @@ impl Service {
                 self.quick_share.reject(&engine_id);
             }
             Event::Code(engine_id, code) => {
-                if let Some(transfer) = self.state.lock().by_engine_id(&engine_id) {
-                    transfer.code = code;
-                }
+                self.state.lock().outgoing_prompt(&engine_id, code);
                 self.transfers_changed().await;
             }
-            Event::Started(engine_id) => {
-                {
-                    let mut state = self.state.lock();
-                    let id = state.by_engine_id(&engine_id).map(|t| t.id.clone());
-                    if let Some(id) = id {
-                        state.start(&id);
-                    }
+            Event::Started(engine_id, route) => {
+                use rqs_lib::channel::SendRoute;
+                if let Some(t) = self.state.lock().by_engine_id(&engine_id) {
+                    t.state = TransferState::Transferring.as_str().into();
+                    t.expires = None;
+                    t.hint = route.map(|r| {
+                        match r {
+                            SendRoute::JoiningHotspot => "Joining phone hotspot…",
+                            SendRoute::Bluetooth => "Bluetooth",
+                            SendRoute::Lan => "Encrypted LAN",
+                            SendRoute::EncryptedHotspot => "Encrypted hotspot",
+                            SendRoute::WifiOnlyHotspot => "Hotspot · Wi-Fi protection only",
+                        }
+                        .to_owned()
+                    });
                 }
                 self.transfers_changed().await;
             }
@@ -881,10 +910,10 @@ impl Service {
             .entry(id.clone())
             .or_insert(Meter { at: now, done });
         let elapsed = now.duration_since(meter.at);
-        if elapsed < PROGRESS_INTERVAL {
+        if elapsed < PROGRESS_INTERVAL && done < size {
             return;
         }
-        let speed = done.saturating_sub(meter.done) as f64 / elapsed.as_secs_f64();
+        let speed = done.saturating_sub(meter.done) as f64 / elapsed.as_secs_f64().max(0.001);
         *meter = Meter { at: now, done };
         self.signals.progress(&id, done, size, speed as u64).await;
     }

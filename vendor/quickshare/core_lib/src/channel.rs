@@ -31,6 +31,17 @@ pub enum TransferType {
     Outbound,
 }
 
+/// Actual outbound transport. A slow LAN transfer is still a LAN transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[ts(export)]
+pub enum SendRoute {
+    Lan,
+    Bluetooth,
+    JoiningHotspot,
+    EncryptedHotspot,
+    WifiOnlyHotspot,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
 #[ts(export)]
 pub struct ChannelMessage {
@@ -43,6 +54,7 @@ pub struct ChannelMessage {
     // Only present when channelDirection is libToFront
     pub rtype: Option<TransferType>,
     pub state: Option<State>,
+    pub route: Option<SendRoute>,
     pub meta: Option<TransferMetadata>,
 }
 
@@ -51,8 +63,8 @@ pub struct ChannelMessage {
 /// Progress used to go out on the shared ChannelMessage broadcast, held to one
 /// message per 100 ms because one per chunk overflowed its 50 slots - and a
 /// full bus can drop the user's Cancel, which travels on the same channel. A
-/// watch keeps only the newest value, so nothing queues and nothing needs
-/// throttling: whoever reads it gets the current progress whenever they look.
+/// watch keeps only the newest value. Handlers also coalesce snapshots before
+/// cloning metadata, so fast sends do not wake every subscriber per chunk.
 static PROGRESS: LazyLock<watch::Sender<HashMap<String, ChannelMessage>>> =
     LazyLock::new(|| watch::channel(HashMap::new()).0);
 
