@@ -1,0 +1,17 @@
+#!/bin/sh
+# Runs PolyDrop without installing it. The service ends with the window, unless
+# one was already running. For the command line: PolyDrop.AppImage polydrop ...
+root=$(dirname "$(readlink -f "$0")")
+export LD_LIBRARY_PATH="$root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+case ${1-} in
+polydrop | polydropd)
+    program=$1
+    shift
+    exec "$root/usr/bin/$program" "$@"
+    ;;
+esac
+# A second service sees that the name is taken, and ends by itself.
+"$root/usr/bin/polydropd" &
+service=$!
+trap 'kill -INT "$service" 2>/dev/null; wait "$service"' EXIT
+"$root/usr/bin/polydrop-ui" "$@"

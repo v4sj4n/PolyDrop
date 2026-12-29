@@ -1,0 +1,98 @@
+name: Package
+
+# A tag such as v0.1.0 also publishes a release. Other runs keep the packages
+# with the run, under "Artifacts".
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["packaging/**", ".github/workflows/package.yml", "Cargo.lock"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is this version
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libdbus-1-dev pkg-config cmake clang \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libfontconfig-dev libfreetype-dev libvulkan-dev \
+            libgtk-4-dev libadwaita-1-dev qt6-base-dev qt6-declarative-dev qt6-svg-dev \
+            desktop-file-utils
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: packaging/build.sh
+      - name: Install the deb and start its programs
+        run: |
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb
+          polydrop --version
+          for program in polydropd polydrop-ui polydrop-gtk polydrop-kde; do
+            ! ldd "/usr/bin/$program" | grep "not found"
+          done
+          chmod +x dist/*.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/*.AppImage polydrop --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PolyDrop-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The rpm and the Arch package install on the systems they are for. The
+  # official Arch image exists for amd64 only.
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64, image: "fedora:latest", run: "dnf install -y ./*.rpm" }
+          - { os: ubuntu-24.04-arm, arch: arm64, image: "fedora:latest", run: "dnf install -y ./*.rpm" }
+          - { os: ubuntu-24.04, arch: amd64, image: "archlinux:latest", run: "pacman -Syu --noconfirm && pacman -U --noconfirm ./*.pkg.tar.zst" }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: PolyDrop-${{ matrix.arch }}
+      - run: ${{ matrix.run }}
+      - name: Start the programs
+        run: |
+          polydrop --version
+          for program in polydropd polydrop-ui polydrop-gtk; do
+            ! ldd "/usr/bin/$program" | grep "not found"
+          done
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: PolyDrop-*
+          merge-multiple: true
+      - run: sha256sum -- * > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes -- *
+        env:
+          GH_TOKEN: ${{ github.token }}

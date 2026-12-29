@@ -1,0 +1,72 @@
+# The deb, rpm and Arch Linux packages. build.sh fills in @...@ and adds the files.
+name: polydrop
+version: "@VERSION@"
+arch: "@ARCH@"
+platform: linux
+section: net
+priority: optional
+maintainer: Vasjan Çupri <v4sj4n@users.noreply.github.com>
+description: |-
+  Exchange files with nearby phones
+  Quick Share for Linux, with apps for GNOME, KDE Plasma and other desktops.
+  AirDrop is experimental and needs an Apple Silicon Mac.
+homepage: https://github.com/v4sj4n/PolyDrop
+license: GPL-3.0-or-later
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.39)
+      - libdbus-1-3
+      - libgcc-s1
+      - libstdc++6
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - default-dbus-session-bus | dbus-session-bus
+    recommends:
+      - bluez
+      - libadwaita-1-0 (>= 1.5)
+      - libgtk-4-1 (>= 4.12)
+      - network-manager
+    suggests:
+      - libqt6svg6
+      - libqt6widgets6
+      - qml6-module-org-kde-kirigami
+  rpm:
+    depends:
+      - glibc >= 2.39
+      - libdbus-1.so.3()(64bit)
+      - libstdc++.so.6()(64bit)
+      - libxcb.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+    recommends:
+      - bluez
+      - libadwaita-1.so.0()(64bit)
+      - libgtk-4.so.1()(64bit)
+      - NetworkManager
+    suggests:
+      - kf6-kirigami
+      - qt6-qtsvg
+  archlinux:
+    depends:
+      - dbus
+      - gcc-libs
+      - glibc
+      - gtk4
+      - libadwaita
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+    suggests:
+      - "bluez: find phones and receive over Bluetooth"
+      - "kirigami: the KDE Plasma app"
+      - "networkmanager: fast transfers over the phone's own Wi-Fi"
+      - "qt6-svg: the KDE Plasma app"
+archlinux:
+  packager: Vasjan Çupri <v4sj4n@users.noreply.github.com>
+deb:
+  compression: xz
+rpm:
+  compression: xz
+contents:
