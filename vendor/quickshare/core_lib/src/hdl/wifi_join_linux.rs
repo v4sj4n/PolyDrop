@@ -46,9 +46,13 @@ const ACTIVE_DEACTIVATING: u32 = 3;
 /// phone that never brings it up tells nobody.
 const SEARCH_BOUND: Duration = Duration::from_secs(20);
 
-/// How long associating and getting an address may take. A phone that refuses
-/// us says so; one that has gone out of range does not.
-const JOIN_BOUND: Duration = Duration::from_secs(10);
+/// How long associating and getting an address may take, for each try. It took
+/// under a second in ten joins. In another the phone refused the first
+/// association, took the second 3 seconds later and then gave no address.
+const JOIN_BOUND: Duration = Duration::from_secs(6);
+
+/// A second join is cheaper than the way back, which asks the receiver again.
+const JOIN_TRIES: u32 = 2;
 
 /// How long a scan stays good enough to join from. The supplicant connects
 /// straight from one that is under 5 seconds old, and scans again otherwise.
@@ -564,14 +568,24 @@ pub async fn join(
     let away = Away::new();
     let assoc_started = Instant::now();
     let connected = async {
-        let active = activate(&bus, &adapter.device, &point, &settings).await?;
-        activated(&bus, &active).await?;
-        Ok(active)
+        for left in (0..JOIN_TRIES).rev() {
+            let attempt = async {
+                let active = activate(&bus, &adapter.device, &point, &settings).await?;
+                activated(&bus, &active).await?;
+                Ok(active)
+            };
+            match tokio::time::timeout(JOIN_BOUND, attempt).await {
+                Ok(result) => return result,
+                Err(_) if left > 0 => {
+                    info!("Bandwidth upgrade: no address from the hotspot, joining it again")
+                }
+                Err(_) => {}
+            }
+        }
+        Err(anyhow!("could not join peer hotspot in time"))
     };
     let outcome = tokio::select! {
-        r = tokio::time::timeout(JOIN_BOUND, connected) => {
-            r.unwrap_or_else(|_| Err(anyhow!("could not join peer hotspot in time")))
-        }
+        r = connected => r,
         _ = cancel.cancelled() => Err(anyhow!("the join was cancelled")),
     };
     match outcome {

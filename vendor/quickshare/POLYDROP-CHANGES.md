@@ -22,3 +22,4 @@ None of these changes has been offered upstream yet.
 | 2026-12-29 | On Linux, phones are no longer told that this computer can join a 6 GHz hotspot, because those need WPA3 and the join uses WPA2 | `hdl/outbound.rs` |
 | 2026-12-29 | A large send to a phone whose Bluetooth address is still being read waits for it, instead of going over the router | `hdl/blea_discovery.rs`, `hdl/direct_link.rs`, `manager.rs` |
 | 2026-12-29 | A test that measures how fast the engine sends to itself, run only on request | `hdl/tests.rs` |
+| 2026-12-29 | On Linux, a hotspot that gives no address within 6 seconds is joined a second time before the send goes back to the shared network | `hdl/wifi_join_linux.rs` |
