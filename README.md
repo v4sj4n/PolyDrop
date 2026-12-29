@@ -11,16 +11,16 @@ A Linux desktop app that exchanges files with nearby Android phones through Quic
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/devices-dark.png">
-    <img src="docs/screenshots/devices-light.png" width="32%" alt="The GNOME app: switches that make this computer visible, four nearby devices with a Send button each, and a recent transfer">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/gnome-devices-dark.png">
+    <img src="docs/screenshots/gnome-devices-light.png" width="32%" alt="The GNOME app: switches that make this computer visible, four nearby devices with a Send button each, and a recent transfer">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/send-dark.png">
-    <img src="docs/screenshots/send-light.png" width="32%" alt="Sending a video of 1.29 GB at 61.3 MB/s, with a progress bar and a Cancel button">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/gnome-send-dark.png">
+    <img src="docs/screenshots/gnome-send-light.png" width="32%" alt="Sending a video of 1.29 GB at 61.3 MB/s, with a progress bar and a Cancel button">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/receive-dark.png">
-    <img src="docs/screenshots/receive-light.png" width="32%" alt="A phone asks to send three files. The window shows the code 4827 to compare, with Accept and Decline buttons">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/gnome-receive-dark.png">
+    <img src="docs/screenshots/gnome-receive-light.png" width="32%" alt="A phone asks to send three files. The window shows the code 4827 to compare, with Accept and Decline buttons">
   </picture>
 </p>
 
